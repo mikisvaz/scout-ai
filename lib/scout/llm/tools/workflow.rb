@@ -107,7 +107,7 @@ module LLM
       task_info[:input_options].include?(input) && task_info[:input_options][input][:required]
     end
 
-    if intent.to_s == 'true'
+    if intent.to_s == 'true' && ! properties.include?(:intent)
       properties[:intent] = {
         type: 'string',
         description: 'Short sentence describing why you are running this command',
