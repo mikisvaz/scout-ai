@@ -1,7 +1,7 @@
 require 'json'
 
 module Chat
-  TOOL_COMPACTATION_MESSAGE = 'TOOL-COMPACTION-RECORD'
+  TOOL_COMPACTION_MESSAGE = 'Tool Compaction Record'
   EPOCH_TOOL_COMPACTATION_NOTICE = {
     role: :assistant,
     content: "=== Context Management ===\nOlder tool interactions were shortened or removed. " \
@@ -31,7 +31,7 @@ module Chat
 
     def policy(context_tokens: nil, immediate_share: nil, max_chars: nil, **overrides)
       tokens = Integer(context_tokens || setting(:tool_context_tokens, 80_000))
-      share = Float(immediate_share || setting(:tool_immediate_share, 0.5))
+      share = Float(immediate_share || setting(:tool_immediate_share, 0.6))
       chars = Integer(max_chars || setting(:tool_compaction_max_chars, 800))
       raise ArgumentError, 'context_tokens must be positive' unless tokens.positive?
       raise ArgumentError, 'immediate_share must be between 0 and 1 (exclusive)' unless share > 0 && share < 1
@@ -63,7 +63,7 @@ module Chat
                           [Integer(value), 0].max
                         end
       end
-      defaults.merge(max_chars: chars)
+      defaults.merge(max_chars: chars, full_budget_chars: (usable * share * 4).floor)
     end
 
     def role(msg)
@@ -141,7 +141,7 @@ module Chat
     # something the reader might mistake for the original.
     def record(pair, chars)
       args = pair.call['arguments']
-      lines = ["[#{Chat::TOOL_COMPACTATION_MESSAGE}]"]
+      lines = ["# #{Chat::TOOL_COMPACTION_MESSAGE}"]
       used = lines.first.size
       add = lambda do |line|
         if used + line.size + 1 <= chars
@@ -168,40 +168,138 @@ module Chat
       {role: :assistant, compacted: true, content: lines.join("\n")}
     end
 
+    # Meta opens a persisted round. Without a fresh marker, a new call
+    # after completed outputs starts a new group. Overlapping calls stay
+    # together even if their outputs arrive in reverse order.
+    def tool_rounds(messages, completed)
+      markers = []
+      messages.each_with_index { |msg, i| markers << i if role(msg) == 'meta' }
+      marker_index = 0
+      previous_marker = nil
+      finish = -1
+      rounds = []
+      completed.sort_by(&:start).each do |pair|
+        while marker_index < markers.size && markers[marker_index] <= pair.start
+          marker_index += 1
+        end
+        marker = marker_index.zero? ? nil : markers[marker_index - 1]
+        if rounds.empty? || (pair.start > finish && (marker.nil? || marker != previous_marker))
+          rounds << []
+        end
+        rounds.last << pair
+        finish = [finish, pair.finish].max
+        previous_marker = marker
+      end
+      rounds.each { |group| group.sort_by!(&:position) }
+    end
+
+    # Both triggers advance the same pin. Replay only completed rounds, so
+    # later rounds cannot move a previously established size boundary.
+    def full_window(messages, completed, policy)
+      budget = policy.fetch(:full_budget_chars)
+      sizes = {}
+      completed.each do |pair|
+        sizes[pair.position] = content(messages[pair.start]).size + content(messages[pair.finish]).size
+      end
+      cutoff = 0
+      protected = {}
+      chars = round_chars = 0
+      reason = nil
+      history_end = indexed = 0
+      pin = previous_end = 0
+      epoch_index = -1
+      nominal = policy[:initial_size]
+      allowance = policy[:threshold]
+      maximum = [policy[:configured_max_size], nominal].max
+      repeat_epochs = 0
+      extended = false
+      seen = {}
+      latest = {}
+      duplicates = {}
+      rounds = tool_rounds(messages, completed)
+      rounds.each do |round|
+        last = round.last.position
+        round_chars = round.sum { |pair| sizes.fetch(pair.position) }
+        chars += round_chars
+        repeats = round.filter_map do |pair|
+          repeated = seen.key?(pair.key)
+          seen[pair.key] = true
+          pair.position if repeated
+        end
+        prior_end = previous_end
+        previous_end = last
+        history_end += round.size
+        # A repeat inside the nominal part may extend the current epoch.
+        repeat_now = epoch_index >= 0 && repeats.any? { |pos| pos <= pin + nominal }
+        if repeat_now
+          extended = true
+          allowance = [nominal + policy[:repeat_increase], maximum].min
+        end
+        next unless chars > budget || last > pin + allowance
+
+        reason = chars > budget ? :size : :count
+        # For an ordinary count overflow the previous completed round ends
+        # the epoch. A batch that straddles the limit closes as a whole.
+        at_previous = reason == :count && prior_end == pin + allowance
+        pin = at_previous ? prior_end : last
+        repeat_epochs += 1 if extended
+        epoch_index += 1
+        period = policy[:epochs_per_increase]
+        increases = period.positive? ? epoch_index / period : 0
+        nominal = [policy[:initial_size] + increases * policy[:size_increase] +
+                   repeat_epochs * policy[:repeat_increase], maximum].min
+        extended = at_previous && repeats.any? { |pos| pos <= pin + nominal }
+        allowance = extended ? [nominal + policy[:repeat_increase], maximum].min : nominal
+        oldest = [cutoff + 1, pin - policy[:full] + 1].max
+        fresh = round
+        chars = fresh.sum { |pair| sizes[pair.position] }
+        first = fresh.first.position
+        j = history_end - fresh.size - 1
+        while j >= 0
+          position = completed[j].position
+          break if position < oldest || chars + sizes[position] > budget
+          chars += sizes[position]
+          first = position
+          j -= 1
+        end
+        cutoff = first - 1
+        while indexed < history_end && completed[indexed].position <= pin
+          pair = completed[indexed]
+          duplicates[pair.key] = pair.position if latest.key?(pair.key)
+          latest[pair.key] = pair.position
+          indexed += 1
+        end
+        protected = {}
+        duplicates.values.sort.reverse_each do |position|
+          next if position > cutoff || chars + sizes[position] > budget
+          protected[position] = true
+          chars += sizes[position]
+        end
+      end
+      {active: !reason.nil?, cutoff: cutoff, protected: protected, chars: chars,
+       reason: reason, round_chars: round_chars, pinned_total: pin,
+       epoch_index: epoch_index, epoch_size: allowance, nominal_size: nominal}
+    end
+
     def compact(messages, policy)
       total = messages.count { |msg| role(msg) == 'function_call_output' }
-      return messages if total <= policy[:threshold] || policy[:initial_size].zero?
+      return messages if policy[:initial_size].zero?
       return messages if policy[:full].zero? && policy[:base_compacted].zero?
       completed = pairs(messages)
-      seen = {}
-      repeats = completed.filter_map do |pair|
-        repeated = seen.key?(pair.key)
-        seen[pair.key] = true
-        pair.position if repeated
-      end
-      schedule = Chat.build_epoch_increment_schedule(total, policy[:threshold], repeats,
-        **policy.slice(:initial_size, :epochs_per_increase, :size_increase, :repeat_increase),
-        max_size: [policy[:configured_max_size], policy[:initial_size]].max)
-      boundary = schedule[:pinned_total]
-      full_after = boundary - policy[:full]
-      growth = (schedule[:nominal_size] - policy[:initial_size]) * policy[:compacted_growth_ratio]
+      window = full_window(messages, completed, policy)
+      return messages unless window[:active]
+      boundary = window[:pinned_total]
+      growth = (window[:nominal_size] - policy[:initial_size]) * policy[:compacted_growth_ratio]
       medium = policy[:base_compacted] + growth.round
       medium = medium.clamp(policy[:base_compacted], [policy[:configured_max_compacted], policy[:base_compacted]].max)
 
-      # A live repeat can extend this epoch. Only completed epochs affect
-      # the medium window, and protection is computed at the frozen boundary.
-      latest = {}
-      protected = {}
-      completed.each do |pair|
-        break if pair.position > boundary
-        protected[pair.key] = pair.position if latest.key?(pair.key)
-        latest[pair.key] = true
-      end
+      full_after = window[:cutoff]
+      protected = window[:protected]
       changes = {}
       compacted = removed = 0
       completed.each do |pair|
         break if pair.position > full_after
-        next if protected[pair.key] == pair.position
+        next if protected.key?(pair.position)
         if pair.position <= full_after - medium
           replacement = nil
           removed += 2
@@ -216,11 +314,13 @@ module Chat
       end
       return messages if changes.empty?
       Log.medium(
-        "Tool compaction: epoch=#{schedule[:epoch_index]} pinned_total=#{boundary} " \
-        "live_calls=#{schedule[:new_calls]}/#{schedule[:epoch_size]} " \
+        "Tool compaction: epoch=#{window[:epoch_index]} pinned_total=#{boundary} " \
+        "live_calls=#{total - boundary}/#{window[:epoch_size]} " \
         "full_before_epoch=#{policy[:full]} medium_window=#{medium} " \
         "compacted_messages=#{compacted} removed_messages=#{removed} " \
-        "protected_calls=#{protected.size}"
+        "protected_calls=#{protected.size} boundary_reason=#{window[:reason]} " \
+        "full_chars=#{window[:chars]} full_budget_chars=#{policy[:full_budget_chars]} " \
+        "newest_round_chars=#{window[:round_chars]}"
       )
       notice = Chat::EPOCH_TOOL_COMPACTATION_NOTICE.merge(content:
         "#{Chat::EPOCH_TOOL_COMPACTATION_NOTICE[:content]}\nCompacted tool messages: #{compacted}\nRemoved tool messages: #{removed}")
@@ -312,6 +412,8 @@ module Chat
             repeated_positions[repeat_cursor] <= pinned_total
         repeat_cursor += 1
       end
+
+      yield pinned_total if block_given? && total_tool_outputs > pinned_total
 
       nominal_visible_end = [
         pinned_total + nominal_size,

@@ -536,7 +536,8 @@ class TestEpochToolCompactation < Test::Unit::TestCase
     result = Chat.epoch_tool_compactation(input)
     marker = input.index { |m| m[:content] == 'round 2' }
     assert_equal input.take(marker + 1), result.take(marker + 1)
-    assert_match(/Compacted tool messages: 8/, result[marker + 1][:content])
+    # The final meta-delimited batch crosses the count limit and stays whole.
+    assert_match(/Compacted tool messages: 2/, result[marker + 1][:content])
     assert_equal snapshot, Marshal.dump(input)
   end
 
@@ -608,5 +609,26 @@ class TestEpochToolCompactation < Test::Unit::TestCase
     parsed = Chat.parse(Chat.print(rendered))
     assert_equal rendered.map { |m| [m[:role].to_s, m[:content]] },
                  parsed.map { |m| [m[:role].to_s, m[:content]] }
+  end
+
+  def test_size_rollover_resets_count_clock_and_freezes_prefix
+    history = []
+    options = {context_tokens: 50_000, threshold: 4, full: 1, initial_size: 4}
+    previous = nil
+    (1..11).each do |i|
+      history << {role: :meta, content: "round #{i}"}
+      history << call_message('read', {n: i}, i.to_s)
+      history << output_message(i.to_s, 'x' * ([5, 6].include?(i) ? 50_000 : 100))
+      next if i < 6
+      policy = Chat::ToolCompaction.policy(**options)
+      w = Chat::ToolCompaction.full_window(history, Chat::ToolCompaction.pairs(history), policy)
+      assert_equal(i <= 10 ? 6 : 10, w[:pinned_total])
+      assert_equal(i <= 10 ? :size : :count, w[:reason])
+      rendered = Chat.epoch_tool_compactation(history, **options)
+      if previous && i <= 10
+        assert_equal JSON.generate(previous), JSON.generate(rendered.take(previous.size))
+      end
+      previous = rendered
+    end
   end
 end

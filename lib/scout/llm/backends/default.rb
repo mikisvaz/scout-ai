@@ -559,7 +559,7 @@ module LLM
           pre_message = ''
         end
 
-        prompt = Chat.prepare_prompt(messages, prompt_strategies, save_file: save_file)
+        prompt = Chat.prepare_prompt(messages, prompt_strategies, options, save_file: save_file)
         formatted_prompt = format_messages(prompt)
         tools = tools(formatted_prompt, options)
         Log.medium pre_message + "Tools: #{Log.fingerprint tools.keys}" if tools

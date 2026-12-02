@@ -30,7 +30,7 @@ module Chat
 
   # The inbox takes the chat path. Only the pairwise strategy receives the
   # optional sizing policy. Registered strategies and Procs take the prompt.
-  def self.prepare_prompt(prompt, prompt_strategies = nil, save_file: nil, tool_compaction: {})
+  def self.prepare_prompt(prompt, prompt_strategies = nil, options={}, save_file: nil)
     return prompt_strategies.call(prompt) if Proc === prompt_strategies
     prompt_strategies = Scout::Config.get(:prompt_strategies, :chat, :scout_ai, env:'PROMPT_STRATEGY', default: DEFAULT_CONTEXT_STRATEGY) if prompt_strategies.nil?
     prompt_strategies = prompt_strategies.split(',') if String === prompt_strategies
@@ -43,6 +43,8 @@ module Chat
                when 'shorten_tools_epoch_increment'
                  Chat.shorten_tools_epoch_increment(prompt)
                when 'epoch_tool_compactation', :epoch_tool_compactation
+                 tool_compaction = IndiferentHash.pull_keys options, :tool_compactation
+                 tool_compaction.keys_to_sym!
                  Chat.epoch_tool_compactation(prompt, **tool_compaction)
                when 'inbox'
                  Chat.inbox(prompt, save_file: save_file)
