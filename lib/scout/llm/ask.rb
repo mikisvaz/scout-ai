@@ -45,8 +45,8 @@ module LLM
     end
 
     job_paths = messages.job_paths
-    meta = Chat.meta(messages)
-    options[:current_meta] = meta if meta and meta.any?
+    meta = Chat.meta(messages.dup)
+    options[:current_meta] = meta.except(:reasoning_replay) if meta && meta.any?
 
     if options[:backend].to_s == 'responses' && options[:previous_response].to_s != 'false'
       messages = Chat.clear(messages, 'previous_response_id')
@@ -122,6 +122,7 @@ module LLM
       else
         mod = BACKENDS[backend]
         raise "Unknown backend: #{backend}" if mod.nil?
+        Chat.meta(messages) unless mod.respond_to?(:serialization_prompt)
         mod.ask(messages, options.merge(request_context: request_context), &block)
       end
     end

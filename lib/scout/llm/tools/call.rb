@@ -45,7 +45,7 @@ module LLM
       role = msg[:role] || msg['role']
       content = msg[:content] || msg['content']
       next nil unless role.to_s == 'meta' && String === content
-      fields = Chat.parse_meta(content)
+      fields = Chat.parse_meta(content).except(:reasoning_replay)
       fields.empty? ? nil : fields
     end.compact
   end

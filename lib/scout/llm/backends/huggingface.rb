@@ -10,6 +10,21 @@ require_relative 'default'
 
 module LLM
   module HuggingfaceMethods
+    include Backend::AssistantReasoning
+
+    def reasoning_fields
+      %w[thinking reasoning_content reasoning]
+    end
+
+    def reasoning_scope(options)
+      config = model_options(options)
+      Digest::SHA256.hexdigest([self::TAG, config[:model], config[:checkpoint], config[:dir]].to_json)
+    end
+
+    def capture_reasoning(response)
+      assistant_reasoning(response['message'] || response)
+    end
+
     MODEL_OPTION_KEYS = %i[
       task checkpoint dir
       chat_template chat_template_kwargs generation_kwargs

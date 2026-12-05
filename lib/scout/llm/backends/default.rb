@@ -1,6 +1,7 @@
 require 'scout'
 require 'securerandom'
 require_relative '../chat'
+require_relative 'serialization'
 
 module LLM
   # Shared implementation for all LLM backends.
@@ -29,6 +30,8 @@ module LLM
     end
 
     module ClassMethods
+      include Serialization
+
       #{{{ CLIENT
 
       def client(options)
@@ -97,7 +100,7 @@ module LLM
         parameters[:input] = messages
 
         parameters = parameters.except(:previous_response_id) if FalseClass === parameters[:previous_response_id]
-        parameters = parameters.except(:previous_response_id) if parameters[:previous_response] == 'false'
+        parameters = parameters.except(:previous_response_id) if parameters[:previous_response].to_s == 'false'
         Misc.insist([0.5, 2, 10, 60]) do
           client.responses.create(parameters: parameters.except(:previous_response))
         end
@@ -347,7 +350,7 @@ module LLM
       def chain_tools(messages, output, tools, options = {}, &block)
         previous_response_id = options[:previous_response_id]
 
-        return output if output === []
+        return output if output.empty?
 
         raise "Output format unknown #{output}" unless (Hash === output.last) && output.last.include?(:role)
 
@@ -355,7 +358,8 @@ module LLM
           begin
             case previous_response_id
             when String
-              output + ask(output, options.except(:tool_choice).merge(return_messages: true, previous_response_id: previous_response_id), &block)
+              results = output.select { |m| m[:role].to_s == 'function_call_output' }
+              output + ask(results, options.except(:tool_choice).merge(return_messages: true, previous_response_id: previous_response_id), &block)
             else
               output + ask(messages + output, options.except(:tool_choice).merge(return_messages: true), &block)
             end
@@ -559,8 +563,10 @@ module LLM
           pre_message = ''
         end
 
-        prompt = Chat.prepare_prompt(messages, prompt_strategies, options, save_file: save_file)
-        formatted_prompt = format_messages(prompt)
+        scope = reasoning_scope(options)
+        projection = serialization_prompt(messages, scope, options)
+        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, save_file: save_file)
+        formatted_prompt = serialize_prompt(prompt)
         tools = tools(formatted_prompt, options)
         Log.medium pre_message + "Tools: #{Log.fingerprint tools.keys}" if tools
 
@@ -611,17 +617,23 @@ module LLM
         reasoning = reasoning response
         Log.medium pre_message + "Reasoning:\n" + Log.color(:cyan, reasoning) if reasoning
 
+        replay = capture_reasoning(response)
         if log_response
           meta = self.update_meta response, current_meta
           meta['reas'] = reasoning if reasoning
           meta['timestamp'] = timestamp
-          messages_with_meta = Chat.setup(messages + [{role: :meta, content: Chat.serialize_meta(meta)}])
+        end
+        round_meta = meta || {}
+        messages_with_meta = messages
+        if round_meta.any?
+          messages_with_meta = Chat.setup(messages + [{role: :meta, content: Chat.serialize_meta(round_meta)}])
         end
 
 
+        response_options = options.merge(save_file: save_file, request_context: request_context)
         output = begin
                    return response if return_response
-                   process_response messages, response, tools, options.merge(save_file: save_file, request_context: request_context), &block
+                   process_response messages, response, tools, response_options, &block
                  rescue Exception => e
 
                    Log.debug pre_message + 'Processing response error. Options: ' + "\n" + JSON.pretty_generate(options.except(:tools))
@@ -646,6 +658,15 @@ module LLM
                  end
 
 
+        if replay
+          packet = [scope, round_signature(output), replay]
+          round_meta['reasoning_replay'] = Base64.urlsafe_encode64(packet.to_json, padding: false)
+          messages_with_meta = Chat.setup(messages + [{role: :meta, content: Chat.serialize_meta(round_meta)}])
+        elsif !log_response && messages.any? { |m| m[:role].to_s == 'meta' }
+          # Retain the boundary between two unlogged recursive calls so the
+          # second one's output cannot become part of the preceding round.
+          messages_with_meta = Chat.setup(messages + [{role: :meta, content: 'replay_boundary=true'}])
+        end
         return output if return_tool_calls
         # ScoutCoder: IndiferentHash.process_options deletes the keys it
         # extracts, so anything pulled out of `options` at the top of `ask`
@@ -653,7 +674,10 @@ module LLM
         # like save_file, relay, client, current_meta) has to be re-merged
         # into the options passed to chain_tools; otherwise the recursive
         # `ask` re-reads a nil and silently falls back to defaults.
-        output = chain_tools messages, output, tools, original_options.merge(client: client, tools: tools, log_response: log_response, current_meta: meta, relay: relay, save_file: save_file, prompt_strategies: prompt_strategies, request_context: request_context)
+        if String === options[:previous_response_id] && options[:previous_response].to_s != 'false'
+          original_options[:previous_response_id] = options[:previous_response_id] = response_options[:previous_response_id]
+        end
+        output = chain_tools messages_with_meta, output, tools, original_options.merge(client: client, tools: tools, log_response: log_response, current_meta: meta, relay: relay, save_file: save_file, prompt_strategies: prompt_strategies, request_context: request_context), &block
 
         if log_response && meta && meta.any?
           # The meta is about to become the first message of a segment that
@@ -681,7 +705,7 @@ module LLM
           output.unshift({role: :meta, content: Chat.serialize_meta(meta)})
         end
 
-        if output.last[:role] != :previous_response_id && options[:previous_response_id]
+        if output.last && output.last[:role].to_s != 'previous_response_id' && String === options[:previous_response_id]
           output << { role: :previous_response_id, content: options[:previous_response_id] }
         end
 
@@ -690,7 +714,7 @@ module LLM
         else
           output = Chat.clean(output)
           return '' if output.nil? || output.empty?
-          Chat.purge(output).last['content']
+          Chat.purge(output).reject { |m| m[:role].to_s == 'meta' }.last&.[]('content') || ''
         end
       end
 

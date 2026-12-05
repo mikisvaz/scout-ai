@@ -159,7 +159,7 @@ module Chat
           tool_definitions.merge!(mcp_tool_definitions)
         end
         next
-      elsif role == 'tool'
+      elsif role == 'tool' && !message['tool_call_id']
         workflow_name, task_name, *inputs = content_tokens(message)
         workflow = require_workflow workflow_name
 

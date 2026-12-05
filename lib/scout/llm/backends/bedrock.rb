@@ -53,11 +53,20 @@ module LLM
       model ||= Scout::Config.get(:model, :bedrock_ask, :ask, :bedrock, env: 'BEDROCK_MODEL_ID')
       type ||= Scout::Config.get(:type, model, default: :messages)
 
-      role, previous_response_id, tools = IndiferentHash.process_options options, :role, :previous_response_id, :tools
-      # ScoutCoder: LLM.parse does not exist (the parser lives in Chat and is
-      # exposed as LLM.messages, which delegates to Chat.parse); this call
-      # raised NoMethodError on every ask. Use the LLM.messages delegation.
-      messages = LLM.messages(question, role)
+      role = options.delete(:role)
+      messages = Chat.indiferent(LLM.messages(question, role))
+      # Claude Messages with thinking uses the same content blocks on Bedrock.
+      # Keep the older text-completion and provider-specific InvokeModel paths.
+      if type.to_sym == :messages && model.to_s.include?('anthropic.claude') &&
+         (model_options[:thinking] || options[:thinking] || options[:return_messages] ||
+          messages.any? { |m| m[:role].to_s == 'meta' && m[:content].to_s.include?('reasoning_replay=') })
+        require_relative 'bedrock_claude'
+        return ClaudeMessages.ask(messages, options.merge(model_options).merge(
+          model: model, client: client, request_context: request_context), &block)
+      end
+
+      previous_response_id, tools = IndiferentHash.process_options options, :previous_response_id, :tools
+      messages = messages.reject { |m| m[:role].to_s == 'meta' }
 
       case type.to_sym 
       when :messages

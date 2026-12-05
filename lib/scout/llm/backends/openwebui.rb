@@ -16,6 +16,10 @@ module LLM
   module OpenWebUIMethods
     include OpenAIMethods
 
+    def reasoning_fields
+      super + %w[thinking]
+    end
+
     def client(options, messages = nil)
       url, key, model, request_timeout = IndiferentHash.process_options options,
         :url, :key, :model, :request_timeout, 

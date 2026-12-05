@@ -31,7 +31,7 @@ module Chat
     end
 
     def policy(context_tokens: nil, immediate_share: nil, max_chars: nil, input_target: nil, output_reserve: nil,
-               small_result_tokens: nil, initial_tool_tokens: nil, request_overhead_tokens: nil, trace: nil, **overrides)
+               small_result_tokens: nil, initial_tool_tokens: nil, request_overhead_tokens: nil, reasoning_tokens: nil, trace: nil, **overrides)
       tokens = Integer(context_tokens || setting(:tool_context_tokens, 200_000))
       share = Float(immediate_share || setting(:tool_immediate_share, 0.6))
       chars = Integer(max_chars || setting(:tool_compaction_max_chars, 800))
@@ -58,8 +58,15 @@ module Chat
       small = Integer(small_result_tokens || setting(:tool_small_result_tokens, 1100))
       start = Integer(initial_tool_tokens || setting(:tool_initial_tokens, 12000))
       raise ArgumentError, 'tool allocations must be positive' unless small.positive? && start.positive?
+      available = ceiling - overhead
+
+      reasoning = Integer(reasoning_tokens ||
+                          setting(:tool_reasoning_tokens, available / 3))
+
+      raise ArgumentError, 'reasoning_tokens must be in [0, available prompt budget)' unless (0...available).cover?(reasoning)
+
       trace = setting(:tool_compaction_trace, false) if trace.nil?
-      {request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
+      {reasoning_tokens: reasoning, request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
        max_chars: chars, small_result_tokens: small, initial_tool_tokens: start,
        threshold: count.call(:threshold, nil), initial_size: count.call(:initial_size, nil),
        full: count.call(:full, 24), medium_calls: count.call(:configured_max_compacted,
@@ -157,13 +164,92 @@ module Chat
       4 + (JSON.generate(object).bytesize / 2.75).ceil
     end
 
-    def batches(items)
+    # Replay is attached by Backend::Serialization before prompt strategies.
+    # These keys describe ownership in Scout and do not reach the provider.
+    NOTICE_RESERVE = 384
+    REPLAY_KEYS = %i[_round _round_size _reasoning].flat_map { |k| [k, k.to_s] }.freeze
+
+    def plain_cost(message)
+      return 0 if %w[reasoning_only meta].include?(role(message))
+      cost(message.except(*REPLAY_KEYS))
+    end
+
+    # Replay decisions use the same prefix at every invocation. When full,
+    # retire a block of old packets to leave room for subsequent inferences.
+    # A packet is indivisible (it can carry a signature or encrypted data).
+    def reasoning_window(messages, fixed, policy)
+      kept = {}
+      used = total = 0
+      pressure = []
+      limit = policy.fetch(:reasoning_tokens)
+      messages.each_with_index do |message, i|
+        space = (policy[:input_ceiling] - policy[:request_overhead_tokens] - fixed[i + 1] - NOTICE_RESERVE).clamp(0, limit)
+        state = message[:_reasoning] || message['_reasoning']
+        if state
+          charge = cost(state)
+          total += charge
+          if charge <= space
+            kept[i] = charge
+            used += charge
+          end
+        end
+        if used > space
+          # Give the newest admitted packet priority even if it alone
+          # exceeds the low-water mark.
+          target = [space * 3 / 4, kept.values.last].max.clamp(0, space)
+          used -= kept.shift.last while used > target
+        end
+        pressure << used
+      end
+      [kept, pressure, total]
+    end
+
+    # A record, removal or intervening notice can invalidate an entire
+    # native round. Strip all its transient tags before generic formatting.
+    def project_reasoning(projected, admitted)
+      result = []
+      sent = 0
+      projected.chunk { |m| m[:_round] || m['_round'] || :ordinary }.each do |round, group|
+        if round == :ordinary
+          result.concat(group)
+          next
+        end
+        first = group.first
+        charge = admitted[first]
+        size = first[:_round_size] || first['_round_size']
+        if charge && size == group.size
+          sent += charge
+        else
+          group.each do |m|
+            next if role(m) == 'reasoning_only'
+            copy = m.clone(freeze: false)
+            REPLAY_KEYS.each { |key| copy.delete(key) }
+            result << copy
+          end
+          next
+        end
+        result.concat(group)
+      end
+      [Chat.setup(result), sent]
+    end
+
+    def batches(items, messages = [])
+      # Scout can interleave call/result pairs from one inference. An
+      # annotated inference is one batch even when its pairs do not overlap.
+      round_end = {}
+      items.each do |pair|
+        owner = messages[pair.start]
+        round = owner && (owner[:_round] || owner['_round'])
+        round_end[round] = pair.finish if round
+      end
       groups = []
       finish = -1
       items.sort_by(&:start).each do |pair|
         groups << [] if pair.start > finish
         groups.last << pair
-        finish = [finish, pair.finish].max
+        owner = messages[pair.start]
+        round = owner && (owner[:_round] || owner['_round'])
+        finish = [finish, round_end.fetch(round, pair.finish), pair.finish].max
       end
       groups.each { |group| group.sort_by!(&:position) }
     end
@@ -267,12 +353,12 @@ module Chat
       sizes = {}.compare_by_identity
       items.each do |p|
         paired_indices[p.start] = paired_indices[p.finish] = true
-        sizes[p] = cost(messages[p.start]) + cost(messages[p.finish])
+        sizes[p] = plain_cost(messages[p.start]) + plain_cost(messages[p.finish])
       end
       overhead = policy.fetch(:request_overhead_tokens)
       fixed = [0]
       messages.each_with_index do |message, i|
-        fixed << fixed.last + (paired_indices[i] ? 0 : cost(message))
+        fixed << fixed.last + (paired_indices[i] ? 0 : plain_cost(message))
       end
       ceiling = policy[:input_ceiling]
       if fixed.last + overhead > ceiling
@@ -280,7 +366,8 @@ module Chat
       end
       # Allow for the notice, envelope and rounding. Small prompts that
       # already fit don't need a notice or this reserve.
-      reserve = 384
+      kept, pressure, reasoning_total = reasoning_window(messages, fixed, policy)
+      reserve = NOTICE_RESERVE
       first_checkpoint = latest_checkpoint = nil
       receipts = Hash.new { |h,p| h[p] = record(p, policy[:max_chars]) }.compare_by_identity
       receipt_cost = Hash.new { |h,p| h[p] = cost(receipts[p]) }.compare_by_identity
@@ -294,11 +381,11 @@ module Chat
       batch_costs = []
       typical_batch_cost = 0
       last_review = 0
-      groups = batches(items)
+      groups = batches(items, messages)
       by_finish = groups.to_h { |group| [group.last.finish, group] }
       fresh = []
       messages.each_index do |i|
-        fixed_here = fixed[i + 1] + overhead
+        fixed_here = fixed[i + 1] + overhead + pressure[i]
         group = by_finish[i]
         unless group
           # Replay pressure from ordinary messages at the offset where it
@@ -381,14 +468,22 @@ module Chat
         end
       end
       checkpoints = [first_checkpoint, latest_checkpoint].compact.uniq
-      estimate = fixed.last + overhead + used + checkpoints.sum { |_, notice| cost(notice) }
+      projected = changes.empty? ? messages : rebuild(messages, items, changes, checkpoints)
+      sent = 0
+      if reasoning_total.positive?
+        admitted = {}.compare_by_identity
+        kept.each { |i, charge| admitted[messages[i]] = charge }
+        projected, sent = project_reasoning(projected, admitted)
+      end
+      estimate = sent + fixed.last + overhead + used + checkpoints.sum { |_, notice| cost(notice) }
       raise ArgumentError, "Tool compaction: estimated input #{estimate} exceeds ceiling #{ceiling} including notice" if estimate > ceiling
       Log.medium("Tool compaction: epoch=#{epochs} pinned_total=#{pin} live_calls=#{items.size - history.count { |p| p.position <= pin }} " \
         "boundary_reason=#{reason} projection=#{projection_id} context_tokens=#{policy[:context_tokens]} input_ceiling=#{ceiling} " \
         "output_reserve=#{policy[:output_reserve]} input_target=#{policy[:input_target]} past_tool_est=#{past_volume} typical_batch_est=#{typical_batch_cost} last_growth_at=#{last_growth_at || 'none'} request_overhead_tokens=#{overhead} fixed_prompt_est=#{fixed.last} active_tool_target=#{active} full_est=#{recent} " \
+        "reasoning_budget=#{policy[:reasoning_tokens]} reasoning_kept_est=#{sent} reasoning_dropped_est=#{reasoning_total - sent} " \
         "exact_medium_est=#{exact} receipt_est=#{receipt_tokens} prompt_est=#{estimate - overhead} estimated_with_reserve=#{estimate} " \
         "compacted_messages=#{replaced} removed_messages=#{removed}")
-      changes.empty? ? messages : rebuild(messages, items, changes, checkpoints)
+      projected
     end
 
     def rebuild(messages, completed, changes, checkpoints)

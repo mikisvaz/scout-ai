@@ -9,6 +9,12 @@ module LLM
   #   - prepending OpenAIMethods into the singleton class (overrides)
   #   - including Backend::ClassMethods into the singleton class (shared logic)
   module OpenAIMethods
+    include Backend::AssistantReasoning
+
+    def capture_reasoning(response)
+      assistant_reasoning(response.dig('choices', 0, 'message'))
+    end
+
     def query(client, messages, tools = [], parameters = {})
       parameters[:messages] = messages
       parameters[:tools] = format_tool_definitions(tools) if tools && tools.any?
@@ -40,25 +46,20 @@ module LLM
 
     def format_tool_call(message)
       tool_call = IndiferentHash.setup(JSON.parse(message[:content]))
-      arguments = tool_call.delete('arguments') || {}
-      name = tool_call[:name]
-      tool_call['type'] = 'function'
-      tool_call['function'] ||= {}
-      tool_call['function']['name'] ||= name || 'function'
-      tool_call['function']['arguments'] = arguments.to_json
-      { role: 'assistant', tool_calls: [tool_call] }
+      function = tool_call['function'] || {}
+      arguments = tool_call['arguments'] || function['arguments'] || {}
+      arguments = arguments.to_json unless String === arguments
+      call = { id: tool_call['id'] || tool_call['call_id'], type: 'function',
+               function: { name: tool_call['name'] || function['name'], arguments: arguments } }
+      { role: 'assistant', tool_calls: [call] }
     end
 
     def format_tool_output(message, last_id = nil)
-      info = begin
-               JSON.parse(message[:content])
-             rescue
-               {error: 'Error parsing tool output', message: $!.message}
-             end
-      id = info.delete('call_id') || info.dig('id') || last_id
-      info['role'] = 'tool'
-      info['tool_call_id'] = id
-      info
+      info = JSON.parse(message[:content])
+      { 'role' => 'tool', 'tool_call_id' => info['call_id'] || info['id'] || last_id,
+        'content' => info['content'] }
+    rescue JSON::ParserError
+      { 'role' => 'tool', 'tool_call_id' => last_id, 'content' => message[:content] }
     end
 
     # Tool-calls in the Chat Completions API are shaped like:
@@ -92,7 +93,11 @@ module LLM
 
       if tool_calls && tool_calls.any?
         tool_calls = tool_calls.collect { |tool_call| parse_tool_call(tool_call) }
-        LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block)
+        output = LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block)
+        if capture_reasoning(response) && !message['content'].to_s.empty?
+          output.unshift(IndiferentHash.setup(role: 'assistant', content: message['content']))
+        end
+        output
       else
         [IndiferentHash.setup(message)]
       end

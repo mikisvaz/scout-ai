@@ -10,6 +10,16 @@ module LLM
   #   - prepending GLMAIMethods into the singleton class (overrides)
   #   - including Backend::ClassMethods into the singleton class (shared logic)
   module GLMAIMethods
+    def reasoning_fields
+      %w[reasoning_content]
+    end
+
+    def legacy_reasoning(meta, options)
+      if meta[:reas] && meta[:model].to_s.match?(/\Aglm/i) && meta[:model] == options[:model]
+        { 'reasoning_content' => meta[:reas].to_s }
+      end
+    end
+
     def format_other(message)
       role = message[:role]
 

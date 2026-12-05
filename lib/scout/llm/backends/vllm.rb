@@ -5,7 +5,8 @@ module LLM
   #
   # We reuse the Responses backend behaviour and only tweak tool-call parsing.
   module VLLMMethods
-    include ResponsesMethods
+    # Use the shared Responses serializer. vLLM chooses which reasoning
+    # item fields it supports and does not require OpenAI encrypted state.
 
     def parse_tool_call(info)
       tool_call = super

@@ -356,3 +356,46 @@ client seam, so its unit test stays disabled (see the comment at the top of
 - [../user/RunningInference.md](../user/RunningInference.md) — User guide for endpoints and providers.
 - [PromptProcessing.md](PromptProcessing.md) — Context management integrated into the backend.
 - [../../research/subsys/backends.md](../../research/subsys/backends.md) — Probe-verified subsystem study (registry, shared loop, provider adapters).
+
+## Reasoning replay and provider serialization
+
+A shared backend can override `capture_reasoning(response)` and
+`serialize_round(round, state)` through its usual methods module. The first
+hook reads native reasoning before tool processing can consume the response.
+The second receives one surviving inference round after prompt strategies
+have run. The ordinary message formatter still handles all other messages.
+
+Scout stores the lossless state in an optional `reasoning_replay` field on
+the existing opening `meta:` line. The value is URL-safe Base64 of JSON.
+`reas` remains the readable log field. The packet identifies the backend,
+configured model and destination by digest, and binds the state to the
+assistant messages and calls it came from. A plain provider summary cannot
+reconstruct a signature or encrypted state. Older GLM chats can reuse
+`reas` when their recorded and requested GLM model names match.
+
+| Adapter | Reasoning carried by the next request |
+| --- | --- |
+| Default, Responses, vLLM | Ordered native reasoning items in Responses input. Responses requests encrypted content and preserves caller-supplied include fields. An explicitly server-chained request sends the new tool results against the returned response ID. |
+| OpenAI Chat, GLM, OpenWebUI | Reasoning fields returned by the endpoint on the assistant message alongside its text and tool calls. GLM uses `reasoning_content`. OpenRouter-compatible endpoints can return structured `reasoning_details`. OpenWebUI forwarding depends on its upstream connection. |
+| Ollama, Hugging Face | Ollama assistant `thinking`, or the reasoning field exposed by the Hugging Face parser. The model's chat template controls what reaches its tokens. |
+| Anthropic, Bedrock Claude Messages | Original signed and redacted content blocks in their assistant block positions, followed by user tool results. The Bedrock Messages adapter handles Claude thinking requests and Chat history. |
+| Relay | Transports the Chat to the remote backend, which must support the replay field. |
+
+Binding state to the round **before** epoch compaction charges the existing
+estimator for its payload. The wire serializer drops replay for a round that
+a strategy splits or partially replaces. A receipt cannot acquire an old
+round's reasoning. Estimates still use Scout's heuristic.
+
+Two further changes fit at this boundary. General tool-call ordering can use
+the same round grouping for inferences without reasoning. OpenAI Responses
+can capture the original assistant message's `phase` and restore it to that
+message during serialization. This implementation groups tool calls only
+when assembling a reasoning-bearing provider round.
+
+Provider references: [OpenAI Responses](https://developers.openai.com/api/docs/guides/reasoning),
+[Z.ai](https://docs.z.ai/guides/capabilities/thinking-mode),
+[Open WebUI](https://docs.openwebui.com/features/chat-conversations/chat-features/reasoning-models/),
+[OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens),
+[Ollama](https://docs.ollama.com/capabilities/tool-calling),
+[Claude](https://platform.claude.com/docs/en/build-with-claude/extended-thinking),
+[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html).

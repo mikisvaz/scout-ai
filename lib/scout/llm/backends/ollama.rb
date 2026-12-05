@@ -3,6 +3,17 @@ require 'ollama-ai'
 
 module LLM
   module OLlamaMethods
+    include Backend::AssistantReasoning
+
+    def reasoning_fields
+      %w[thinking]
+    end
+
+    def capture_reasoning(response)
+      fields = response.filter_map { |part| assistant_reasoning(part['message']) }
+      { 'thinking' => fields.map { |f| f['thinking'] }.join } unless fields.empty?
+    end
+
     def extra_options(options, messages = nil)
       format = IndiferentHash.process_options options, :format
 
@@ -69,7 +80,11 @@ module LLM
 
         if tool_calls && tool_calls.any?
           tool_calls = tool_calls.collect { |tool_call| parse_tool_call(tool_call) }
-          LLM.process_calls tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block
+          output = LLM.process_calls tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block
+          if message[:thinking] && !message[:content].to_s.empty?
+            output.unshift(IndiferentHash.setup(role: 'assistant', content: message[:content]))
+          end
+          output
         else
           [message]
         end
@@ -125,6 +140,7 @@ module LLM
     end
 
     def reasoning(response, current_meta = nil)
+      capture_reasoning(response)&.fetch('thinking')&.tr("\n", ' ')
     end
 
   end

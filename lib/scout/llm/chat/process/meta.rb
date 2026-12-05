@@ -291,7 +291,7 @@ module Chat
         inference_id: inference_id,
         deduplication: deduplication,
         meta_address: pending[:address],
-        meta: IndiferentHash.setup(pending[:meta].except(:reas)),
+        meta: IndiferentHash.setup(pending[:meta].except(:reas, :reasoning_replay)),
         messages: pending[:messages],
         message_addresses: pending[:message_addresses],
         orphan: pending[:messages].empty?
@@ -425,7 +425,7 @@ module Chat
       if keep_reas
         message.dup
       else
-        { role: :meta, content: serialize_meta(meta.except(:reas)) }
+        { role: :meta, content: serialize_meta(meta.except(:reas, :reasoning_replay)) }
       end
     end.compact
 
