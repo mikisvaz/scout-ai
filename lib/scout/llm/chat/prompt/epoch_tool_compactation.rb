@@ -8,7 +8,7 @@ module Chat
     role: TOOL_COMPACTION_ROLE,
     content: "=== Context Management ===\nOlder tool interactions were shortened or removed. " \
              "Records describe calls that already ran. Use the recorded job to recover an output when available. " \
-             "A missing result alone is no reason to repeat a call."
+             "Before quoting values from a missing result, read the saved evidence or its source."
   }.freeze
 
   module ToolCompaction
@@ -31,7 +31,7 @@ module Chat
     end
 
     def policy(context_tokens: nil, immediate_share: nil, max_chars: nil, input_target: nil, output_reserve: nil,
-               small_result_tokens: nil, initial_tool_tokens: nil, request_overhead_tokens: nil, reasoning_tokens: nil, trace: nil, **overrides)
+               small_result_tokens: nil, initial_tool_tokens: nil, request_overhead_tokens: nil, reasoning_tokens: nil, output_envelope: nil, trace: nil, **overrides)
       tokens = Integer(context_tokens || setting(:tool_context_tokens, 200_000))
       share = Float(immediate_share || setting(:tool_immediate_share, 0.6))
       chars = Integer(max_chars || setting(:tool_compaction_max_chars, 800))
@@ -65,8 +65,10 @@ module Chat
 
       raise ArgumentError, 'reasoning_tokens must be in [0, available prompt budget)' unless (0...available).cover?(reasoning)
 
+      # Ollama forwards additional fields from the Scout tool-output envelope.
+      output_envelope = setting(:tool_output_envelope, false) if output_envelope.nil?
       trace = setting(:tool_compaction_trace, false) if trace.nil?
-      {reasoning_tokens: reasoning, request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
+      {output_envelope: %w[1 true yes].include?(output_envelope.to_s.downcase), reasoning_tokens: reasoning, request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
        max_chars: chars, small_result_tokens: small, initial_tool_tokens: start,
        threshold: count.call(:threshold, nil), initial_size: count.call(:initial_size, nil),
        full: count.call(:full, 24), medium_calls: count.call(:configured_max_compacted,
@@ -89,6 +91,10 @@ module Chat
       nil
     end
 
+    def call_id(data)
+      (data['call_id'] || data['id'] || data['tool_use_id']).to_s
+    end
+
     Pair = Struct.new(:start, :finish, :position, :call, :output)
 
     # Output order defines the clock, even when an output is malformed.
@@ -104,17 +110,17 @@ module Chat
           call = payload(msg)
           next unless call
           previous = Pair.new(i, nil, nil, call)
-          id = call['id'].to_s
+          id = call_id(call)
           (pending[id] ||= []) << previous unless id.empty?
         when 'function_call_output'
           position += 1
           output = payload(msg)
           next unless output
-          id = output['id'].to_s
+          id = call_id(output)
           if id.empty?
             next unless previous && previous.start == i - 1
             pair = previous
-            pending[pair.call['id'].to_s]&.delete(pair)
+            pending[call_id(pair.call)]&.delete(pair)
           else
             pair = pending[id]&.shift
             next unless pair
@@ -141,10 +147,28 @@ module Chat
         end
       end
       add.call("Tool: #{pair.call['name']}")
-      add.call("Call id: #{pair.call['id'] || pair.output['id']}")
+      add.call("Call id: #{call_id(pair.call)}")
       step = pair.output['step']
       add.call("Full output found in job: #{step}") unless step.to_s.empty?
       add.call("Original sizes: arguments #{args.to_json.size} chars, output #{pair.output['content'].to_s.size} chars")
+      # Preserve a short result in full when the arguments were the expensive
+      # part. Quote tool data and keep data-bearing receipts out of system role.
+      output = pair.output['content']
+      before = lines.length
+      add.call("Result (JSON): #{JSON.generate(output)}") if pair.output.key?('content') && output.to_s.size <= chars
+      if before == lines.length && output.is_a?(String) && output.start_with?('{')
+        begin
+          object = JSON.parse(output)
+          if object.is_a?(Hash)
+            %w[exception id revision path source].each do |key|
+              add.call("Result #{key}: #{JSON.generate(object[key])}") if object.key?(key)
+            end
+          end
+        rescue JSON::ParserError
+          # A tool may return ordinary text beginning with a brace.
+        end
+      end
+      result_fields = lines.length > before
       if args.is_a?(Hash)
         args.each do |key, value|
           rendered = case value
@@ -156,7 +180,7 @@ module Chat
           add.call("  #{key}=#{rendered}")
         end
       end
-      {role: TOOL_COMPACTION_ROLE, compacted: true, content: lines.join("\n")}
+      {role: result_fields ? :user : TOOL_COMPACTION_ROLE, compacted: true, content: lines.join("\n")}
     end
 
     # Estimate the cost of the same Scout message for inference and chat export.
@@ -174,34 +198,52 @@ module Chat
       cost(message.except(*REPLAY_KEYS))
     end
 
-    # Replay decisions use the same prefix at every invocation. When full,
-    # retire a block of old packets to leave room for subsequent inferences.
-    # A packet is indivisible (it can carry a signature or encrypted data).
-    def reasoning_window(messages, fixed, policy)
-      kept = {}
-      used = total = 0
-      pressure = []
-      limit = policy.fetch(:reasoning_tokens)
-      messages.each_with_index do |message, i|
-        space = (policy[:input_ceiling] - policy[:request_overhead_tokens] - fixed[i + 1] - NOTICE_RESERVE).clamp(0, limit)
+    # Estimate the output passed to the backend without serializing the
+    # already-encoded Scout envelope again. Keep arguments conservatively sized.
+    def output_cost(pair, policy)
+      output = pair.output
+      fields = policy[:output_envelope] ? output : output.slice('content', 'name')
+      cost(fields.merge('role' => 'tool', 'tool_call_id' => call_id(output)))
+    end
+
+    def round_id(message)
+      message[:_round] || message['_round']
+    end
+
+    # Process packets on the same prefix clock as tool batches. When a tool
+    # edit invalidates a packet, free its allocation for subsequent rounds.
+    class ReplayWindow
+      attr_reader :used, :total, :invalidated, :kept
+
+      def initialize(limit)
+        @limit = limit
+        @kept = {}
+        @used = @total = @invalidated = 0
+      end
+
+      def observe(message, space)
+        space = space.clamp(0, @limit)
         state = message[:_reasoning] || message['_reasoning']
         if state
-          charge = cost(state)
-          total += charge
-          if charge <= space
-            kept[i] = charge
-            used += charge
+          charge = ToolCompaction.cost(state)
+          @total += charge
+          round = ToolCompaction.round_id(message)
+          if round && charge <= space
+            @kept[round] = charge
+            @used += charge
           end
         end
-        if used > space
-          # Give the newest admitted packet priority even if it alone
-          # exceeds the low-water mark.
-          target = [space * 3 / 4, kept.values.last].max.clamp(0, space)
-          used -= kept.shift.last while used > target
-        end
-        pressure << used
+        return unless @used > space
+        target = [space * 3 / 4, @kept.values.last].max.clamp(0, space)
+        @used -= @kept.shift.last while @used > target
       end
-      [kept, pressure, total]
+
+      def invalidate(round)
+        charge = @kept.delete(round)
+        return unless charge
+        @used -= charge
+        @invalidated += charge
+      end
     end
 
     # A record, removal or intervening notice can invalidate an entire
@@ -215,7 +257,7 @@ module Chat
           next
         end
         first = group.first
-        charge = admitted[first]
+        charge = admitted[round]
         size = first[:_round_size] || first['_round_size']
         if charge && size == group.size
           sent += charge
@@ -256,67 +298,98 @@ module Chat
 
     # Select history only at a committed boundary. Charge each record its
     # rendered cost. Prefer complete small results to receipts.
-    def select_history(previous, history, fresh, capacity, available, policy, sizes, receipt_cost, typical_batch_cost)
+    HistoryCosts = Struct.new(:policy, :sizes, :receipt_cost, :round_for, :round_pairs, :replay)
+
+    def select_history(previous, history, fresh, capacity, available, typical_batch_cost, costs)
+      policy, sizes, receipt_cost, round_for, round_pairs, replay = costs.values
       retained = {}.compare_by_identity
       recent = medium = 0
-      # Keep the new batch whole when possible. A batch that by itself
-      # exceeds the available input falls back to bounded individual records.
+      older = history.last(policy[:medium_calls] + policy[:full])
+      candidates = older.reverse.select { |p| previous.key?(p) }
+
+      # Protect compact observations before admitting a burst at the hard
+      # input ceiling. Unused protected space can be borrowed immediately.
       fresh_cost = fresh.sum { |p| sizes[p] }
+
+      floor = (capacity * (1 - policy[:immediate_share])).floor
+
+      if fresh_cost <= available
+        floor = [floor, available - fresh_cost].min
+      end
+
+      candidates.first(policy[:medium_calls]).each do |p|
+        next if previous[p] == :record || sizes[p] > policy[:small_result_tokens]
+        next if medium + sizes[p] > floor
+        retained[p] = :exact
+        medium += sizes[p]
+      end
+
       fresh.reverse_each do |p|
         next unless previous.key?(p)
-        if previous[p] != :record && (fresh_cost <= available || recent + sizes[p] <= available)
+        if previous[p] != :record && recent + medium + sizes[p] <= available
           retained[p] = :full
           recent += sizes[p]
-        elsif recent + receipt_cost[p] <= available
+        elsif recent + medium + receipt_cost[p] <= available
           retained[p] = :record
           recent += receipt_cost[p]
         end
       end
-      # Aim to admit two more typical batches between historical rewrites.
-      # The adjacent-pair exception below can borrow some of this space.
-      reserve = (2 * typical_batch_cost).clamp(capacity - capacity * 3 / 4, (capacity + 1) / 2)
+
+      # A large batch must not set aside half the next epoch for future work.
+      reserve = [2 * typical_batch_cost, capacity / 4].min
       target = capacity - reserve
-      recent_limit = (target * policy[:immediate_share]).floor
-      older = history.last(policy[:medium_calls] + policy[:full])
-      tail = older.last(policy[:full]).reverse_each
-      tail.each do |p|
-        # Permit one adjacent historical pair to borrow medium space.
-        break unless previous.key?(p) && previous[p] != :record
-        limit = p.equal?(older.last) ? capacity * 3 / 4 : recent_limit
-        break if recent + sizes[p] > limit
-        retained[p] = :full
-        recent += sizes[p]
+      # Keep recovery pointers for a few otherwise unaffordable results.
+      pointer_budget = [target - recent - medium, 0].max / 5
+      candidates.each do |p|
+        next if retained.key?(p) || p.output['step'].to_s.empty?
+        next if sizes[p] <= policy[:small_result_tokens] || sizes[p] <= receipt_cost[p]
+        next if receipt_cost[p] > pointer_budget
+        # The next pass may still preserve the entire native round.
+        next if replay.kept.key?(round_for[p]) && previous[p] != :record
+        retained[p] = :record
+        pointer_budget -= receipt_cost[p]
+        medium += receipt_cost[p]
       end
 
-      # Reserve medium space before lending spare capacity to the recent tail.
-      candidates = older.reverse.select { |p| previous.key?(p) && !retained.key?(p) }
-      # Give useful recovery pointers a small first claim; unused space
-      # immediately returns to exact results. Avoid spending it on a receipt
-      # for a pair that could be cheaper to keep verbatim.
-      pointer_budget = [target - recent_limit, 0].max / 5
+      # Prefer complete replayable rounds when buying additional exact pairs.
+      # Already protected observations reduce the incremental price of a round.
+      eligible = {}.compare_by_identity
+      older.each { |p| eligible[p] = true }
+      seen = {}
       candidates.each do |p|
-        next if sizes[p] <= policy[:small_result_tokens]
-        charge = receipt_cost[p]
-        next if medium + charge > pointer_budget || recent + medium + charge > target
-        retained[p] = :record
+        round = round_for[p]
+        next unless round && replay.kept.key?(round) && !seen[round]
+        seen[round] = true
+        group = round_pairs.fetch(round)
+        next unless group.all? { |q| eligible[q] && previous[q] && previous[q] != :record }
+        missing = group.reject { |q| retained.key?(q) }
+        charge = missing.sum { |q| sizes[q] }
+        next if recent + medium + charge > target
+        missing.each { |q| retained[q] = :exact }
         medium += charge
       end
+
+      tail = {}.compare_by_identity
+      older.last(policy[:full]).each { |p| tail[p] = true }
       candidates.each do |p|
-        next if previous[p] == :record || sizes[p] > policy[:small_result_tokens] || recent + medium + sizes[p] > target
-        retained[p] = :exact
-        medium += sizes[p]
+        next if retained.key?(p) || previous[p] == :record
+        next unless tail.key?(p) || sizes[p] <= policy[:small_result_tokens]
+        next if recent + medium + sizes[p] > target
+        if tail.key?(p)
+          retained[p] = :full
+          recent += sizes[p]
+        else
+          retained[p] = :exact
+          medium += sizes[p]
+        end
       end
-      tail.each do |p|
+      candidates.each do |p|
         next if retained.key?(p)
-        break unless previous.key?(p) && previous[p] != :record
-        break if recent + medium + sizes[p] > target
-        retained[p] = :full
-        recent += sizes[p]
-      end
-      candidates.each do |p|
-        next if retained.key?(p) || recent + medium + receipt_cost[p] > target
-        retained[p] = :record
-        medium += receipt_cost[p]
+        exact = previous[p] != :record && sizes[p] <= receipt_cost[p]
+        charge = exact ? sizes[p] : receipt_cost[p]
+        next if recent + medium + charge > target
+        retained[p] = exact ? :exact : :record
+        medium += charge
       end
       [retained, recent + medium]
     end
@@ -353,7 +426,7 @@ module Chat
       sizes = {}.compare_by_identity
       items.each do |p|
         paired_indices[p.start] = paired_indices[p.finish] = true
-        sizes[p] = plain_cost(messages[p.start]) + plain_cost(messages[p.finish])
+        sizes[p] = plain_cost(messages[p.start]) + output_cost(p, policy)
       end
       overhead = policy.fetch(:request_overhead_tokens)
       fixed = [0]
@@ -366,13 +439,28 @@ module Chat
       end
       # Allow for the notice, envelope and rounding. Small prompts that
       # already fit don't need a notice or this reserve.
-      kept, pressure, reasoning_total = reasoning_window(messages, fixed, policy)
+      replay = ReplayWindow.new(policy.fetch(:reasoning_tokens))
+      round_for = {}.compare_by_identity
+      items.each { |p| round_for[p] = round_id(messages[p.start]) }
+      round_pairs = items.group_by { |p| round_for[p] }
+      evictions = {}.compare_by_identity
+      epochs = 0
+      commit = lambda do |previous, selection, cause, available|
+        previous.each do |p, old|
+          next if selection[p] && (selection[p] != :record || old == :record)
+          replay.invalidate(round_for[p])
+          if policy[:trace]
+            evictions[p] = " eviction_epoch=#{epochs} eviction_reason=#{cause} available_tool_est=#{available}"
+          end
+        end
+      end
       reserve = NOTICE_RESERVE
       first_checkpoint = latest_checkpoint = nil
       receipts = Hash.new { |h,p| h[p] = record(p, policy[:max_chars]) }.compare_by_identity
       receipt_cost = Hash.new { |h,p| h[p] = cost(receipts[p]) }.compare_by_identity
+      costs = HistoryCosts.new(policy, sizes, receipt_cost, round_for, round_pairs, replay)
       active = policy[:initial_tool_tokens]
-      pin = epochs = used = 0
+      pin = used = 0
       reason = :initial
       retained = {}.compare_by_identity
       history = []
@@ -385,7 +473,9 @@ module Chat
       by_finish = groups.to_h { |group| [group.last.finish, group] }
       fresh = []
       messages.each_index do |i|
-        fixed_here = fixed[i + 1] + overhead + pressure[i]
+        fixed_here = fixed[i + 1] + overhead
+        replay.observe(messages[i], ceiling - fixed_here - reserve)
+        fixed_here += replay.used
         group = by_finish[i]
         unless group
           # Replay pressure from ordinary messages at the offset where it
@@ -394,11 +484,12 @@ module Chat
           next if used + fixed_here <= ceiling - (epochs.zero? ? 0 : reserve)
           available = [ceiling - fixed_here - reserve, 0].max
           selection, used = select_history(retained, history.take(history.size - fresh.size), fresh,
-                                           [active, available].min, available, policy, sizes, receipt_cost, typical_batch_cost)
+                                           [active, available].min, available, typical_batch_cost, costs)
           if projection_changed?(retained, selection)
             reason = :input
             pin = last_review = history.last.position
             epochs += 1
+            commit.call(retained, selection, reason, available)
             latest_checkpoint = checkpoint(epochs, pin, history.size, selection, retained)
             first_checkpoint ||= latest_checkpoint
           end
@@ -433,11 +524,12 @@ module Chat
         used = candidate
         if candidate > capacity || count_due
           last_review = group.last.position
-          selection, charge = select_history(retained, history, group, capacity, available, policy, sizes, receipt_cost, typical_batch_cost)
+          selection, charge = select_history(retained, history, group, capacity, available, typical_batch_cost, costs)
           if projection_changed?(retained, selection)
             reason = candidate > capacity ? :size : :count
             epochs += 1
             pin = group.last.position
+            commit.call(retained, selection, reason, available)
             latest_checkpoint = checkpoint(epochs, pin, history.size + group.size, selection, retained)
             first_checkpoint ||= latest_checkpoint
           end
@@ -450,7 +542,8 @@ module Chat
       removed = replaced = exact = recent = receipt_tokens = 0
       items.each do |p|
         if policy[:trace]
-          Log.medium "Tool compaction pair: projection=#{projection_id} position=#{p.position} id=#{p.call['id']} tool=#{p.call['name']} state=#{retained.fetch(p, :removed)} pair_est=#{sizes[p]}"
+          envelope_delta = plain_cost(messages[p.finish]) - output_cost(p, policy)
+          Log.medium "Tool compaction pair: projection=#{projection_id} position=#{p.position} id=#{p.call['id']} tool=#{p.call['name']} state=#{retained.fetch(p, :removed)} pair_est=#{sizes[p]} envelope_delta_est=#{envelope_delta}#{evictions[p]}"
         end
         case retained[p]
         when :full then recent += sizes[p]
@@ -468,19 +561,21 @@ module Chat
         end
       end
       checkpoints = [first_checkpoint, latest_checkpoint].compact.uniq
+      # At a nearly exhausted hard ceiling even a notice may not fit. Keep
+      # the first warning in preference to the latest checkpoint.
+      notice_space = ceiling - overhead - fixed.last - replay.used - used
+      checkpoints = checkpoints.take_while { |_, n| (notice_space -= cost(n)) >= 0 }
       projected = changes.empty? ? messages : rebuild(messages, items, changes, checkpoints)
       sent = 0
-      if reasoning_total.positive?
-        admitted = {}.compare_by_identity
-        kept.each { |i, charge| admitted[messages[i]] = charge }
-        projected, sent = project_reasoning(projected, admitted)
+      if replay.total.positive?
+        projected, sent = project_reasoning(projected, replay.kept)
       end
       estimate = sent + fixed.last + overhead + used + checkpoints.sum { |_, notice| cost(notice) }
       raise ArgumentError, "Tool compaction: estimated input #{estimate} exceeds ceiling #{ceiling} including notice" if estimate > ceiling
       Log.medium("Tool compaction: epoch=#{epochs} pinned_total=#{pin} live_calls=#{items.size - history.count { |p| p.position <= pin }} " \
         "boundary_reason=#{reason} projection=#{projection_id} context_tokens=#{policy[:context_tokens]} input_ceiling=#{ceiling} " \
         "output_reserve=#{policy[:output_reserve]} input_target=#{policy[:input_target]} past_tool_est=#{past_volume} typical_batch_est=#{typical_batch_cost} last_growth_at=#{last_growth_at || 'none'} request_overhead_tokens=#{overhead} fixed_prompt_est=#{fixed.last} active_tool_target=#{active} full_est=#{recent} " \
-        "reasoning_budget=#{policy[:reasoning_tokens]} reasoning_kept_est=#{sent} reasoning_dropped_est=#{reasoning_total - sent} " \
+        "reasoning_budget=#{policy[:reasoning_tokens]} reasoning_kept_est=#{sent} reasoning_total_est=#{replay.total} reasoning_dropped_est=#{replay.total - sent} reasoning_budget_dropped_est=#{replay.total - replay.used - replay.invalidated} reasoning_round_invalidated_est=#{replay.invalidated + replay.used - sent} " \
         "exact_medium_est=#{exact} receipt_est=#{receipt_tokens} prompt_est=#{estimate - overhead} estimated_with_reserve=#{estimate} " \
         "compacted_messages=#{replaced} removed_messages=#{removed}")
       projected
@@ -498,10 +593,11 @@ module Chat
       safe = 0
       notices = Hash.new { |h,k| h[k] = [] }
       anchors = checkpoints.group_by(&:first)
-      (0..anchors.keys.max).each do |i|
+      (0..(anchors.keys.max || -1)).each do |i|
         anchors[i]&.each { |_, notice| notices[safe] << notice }
         open += events.fetch(i, 0)
-        safe = i + 1 if open.zero?
+        same_round = messages[i + 1] && round_id(messages[i]) && round_id(messages[i]) == round_id(messages[i + 1])
+        safe = i + 1 if open.zero? && !same_round
       end
       open = 0
       pending = []
@@ -600,6 +696,7 @@ module Chat
         }
       end
 
+      raise ArgumentError, 'epoch schedule must advance' unless current_epoch_size.positive?
       pinned_total += current_epoch_size
       completed_repeat_epochs += 1 if repeat_detected
       epoch_index += 1
