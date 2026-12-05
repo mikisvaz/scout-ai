@@ -83,6 +83,8 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
   compactation_all
 
   named_conversations
+
+  pass_tests
   test=test{
    task
    clean
@@ -93,6 +95,7 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
    path
    baking
   }
+  
  }
  lib=lib {
   scout-ai.rb

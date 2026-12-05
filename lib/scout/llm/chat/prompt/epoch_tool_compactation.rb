@@ -1,9 +1,11 @@
 require 'json'
+require 'securerandom'
 
 module Chat
+  TOOL_COMPACTION_ROLE = :system
   TOOL_COMPACTION_MESSAGE = 'Tool Compaction Record'
   EPOCH_TOOL_COMPACTATION_NOTICE = {
-    role: :assistant,
+    role: TOOL_COMPACTION_ROLE,
     content: "=== Context Management ===\nOlder tool interactions were shortened or removed. " \
              "Records describe calls that already ran. Use the recorded job to recover an output when available. " \
              "A missing result alone is no reason to repeat a call."
@@ -12,8 +14,7 @@ module Chat
   module ToolCompaction
     extend self
 
-    # 20% for non-tool messages, schemas and generation. Full pairs are
-    # estimated at 400 tokens each. Medium pairs budget four chars per token.
+    # Count limits for this strategy and accepted legacy config names.
     SETTINGS = {
       threshold: :epoch_tool_call_threshold, full: :epoch_full_tool_calls,
       base_compacted: :epoch_compacted_tool_calls, initial_size: :epoch_size,
@@ -29,8 +30,9 @@ module Chat
       Scout::Config.get(key, :prompt, :context, env: key.to_s.upcase, default: default)
     end
 
-    def policy(context_tokens: nil, immediate_share: nil, max_chars: nil, **overrides)
-      tokens = Integer(context_tokens || setting(:tool_context_tokens, 80_000))
+    def policy(context_tokens: nil, immediate_share: nil, max_chars: nil, input_target: nil, output_reserve: nil,
+               small_result_tokens: nil, initial_tool_tokens: nil, request_overhead_tokens: nil, trace: nil, **overrides)
+      tokens = Integer(context_tokens || setting(:tool_context_tokens, 200_000))
       share = Float(immediate_share || setting(:tool_immediate_share, 0.6))
       chars = Integer(max_chars || setting(:tool_compaction_max_chars, 800))
       raise ArgumentError, 'context_tokens must be positive' unless tokens.positive?
@@ -39,31 +41,29 @@ module Chat
       unknown = overrides.keys - SETTINGS.keys
       raise ArgumentError, "Unknown tool compaction settings #{unknown.inspect}" unless unknown.empty?
 
-      usable = tokens * 0.8
-      hot = [(usable * share / 400).floor, 2].max
-      medium = (usable * (1 - share) * 4 / chars).floor
-      full = [hot / 4, 1].max
-      epoch = [hot / 4, 1].max
-      peak = hot - full
-      base = medium / 2
-      growth = [(epoch / 2.0).round, 1].max
-      defaults = {
-        threshold: hot * 5 / 8, full: full, initial_size: epoch,
-        base_compacted: base, configured_max_compacted: medium,
-        configured_max_size: peak, epochs_per_increase: 3,
-        size_increase: growth, repeat_increase: growth,
-        compacted_growth_ratio: (medium - base).to_f / [peak - epoch, 1].max
-      }
-      SETTINGS.each do |key, config_key|
-        value = overrides[key] || setting(config_key, defaults.fetch(key))
-        defaults[key] = if key == :compacted_growth_ratio
-                          ratio = Float(value)
-                          ratio.finite? && ratio.positive? ? ratio : 0.0
-                        else
-                          [Integer(value), 0].max
-                        end
+      reserve = Integer(output_reserve || setting(:tool_output_reserve, 4096))
+      target = Integer(input_target || setting(:tool_input_target, tokens))
+      ceiling = [target, tokens - reserve].min
+      raise ArgumentError, 'invalid input target or output reserve' unless reserve >= 0 && ceiling.positive?
+      # Tool definitions and provider formatting are expanded after this strategy.
+      # Reserve space for them without embedding knowledge of any backend.
+      overhead = Integer(request_overhead_tokens || setting(:tool_request_overhead_tokens, ceiling / 5))
+      raise ArgumentError, 'request_overhead_tokens must be in [0, input ceiling)' unless (0...ceiling).cover?(overhead)
+      # Count-based reviews are opt-in. An explicit epoch size of zero
+      # retains its historical meaning of disabling this strategy.
+      count = lambda do |key, fallback|
+        value = overrides[key] || setting(SETTINGS.fetch(key), fallback)
+        [Integer(value), 0].max unless value.nil?
       end
-      defaults.merge(max_chars: chars, full_budget_chars: (usable * share * 4).floor)
+      small = Integer(small_result_tokens || setting(:tool_small_result_tokens, 1100))
+      start = Integer(initial_tool_tokens || setting(:tool_initial_tokens, 12000))
+      raise ArgumentError, 'tool allocations must be positive' unless small.positive? && start.positive?
+      trace = setting(:tool_compaction_trace, false) if trace.nil?
+      {request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
+       max_chars: chars, small_result_tokens: small, initial_tool_tokens: start,
+       threshold: count.call(:threshold, nil), initial_size: count.call(:initial_size, nil),
+       full: count.call(:full, 24), medium_calls: count.call(:configured_max_compacted,
+         count.call(:base_compacted, 160))}
     end
 
     def role(msg)
@@ -82,15 +82,7 @@ module Chat
       nil
     end
 
-    def canonical(value)
-      case value
-      when Hash then value.sort.to_h.transform_values { |v| canonical(v) }
-      when Array then value.map { |v| canonical(v) }
-      else value
-      end
-    end
-
-    Pair = Struct.new(:start, :finish, :position, :call, :output, :key)
+    Pair = Struct.new(:start, :finish, :position, :call, :output)
 
     # Output order defines the clock, even when an output is malformed.
     # Unmatched messages never become eligible for compaction.
@@ -123,18 +115,10 @@ module Chat
           pair.finish = i
           pair.position = position
           pair.output = output
-          pair.key = [pair.call['name'], canonical(pair.call['arguments'] || {})]
           completed << pair
         end
       end
       completed
-    end
-
-    def oversized?(pair, messages, chars)
-      return true if content(messages[pair.start]).size + content(messages[pair.finish]).size > chars
-      return true if pair.output['content'].to_s.size > chars / 2
-      args = pair.call['arguments']
-      args.is_a?(Hash) && args.any? { |_, v| v.is_a?(String) && v.size > chars / 4 }
     end
 
     # Add whole fields only. Never turn a partial command, id or path into
@@ -165,179 +149,250 @@ module Chat
           add.call("  #{key}=#{rendered}")
         end
       end
-      {role: :assistant, compacted: true, content: lines.join("\n")}
+      {role: TOOL_COMPACTION_ROLE, compacted: true, content: lines.join("\n")}
     end
 
-    # Meta opens a persisted round. Without a fresh marker, a new call
-    # after completed outputs starts a new group. Overlapping calls stay
-    # together even if their outputs arrive in reverse order.
-    def tool_rounds(messages, completed)
-      markers = []
-      messages.each_with_index { |msg, i| markers << i if role(msg) == 'meta' }
-      marker_index = 0
-      previous_marker = nil
+    # Estimate the cost of the same Scout message for inference and chat export.
+    def cost(object)
+      4 + (JSON.generate(object).bytesize / 2.75).ceil
+    end
+
+    def batches(items)
+      groups = []
       finish = -1
-      rounds = []
-      completed.sort_by(&:start).each do |pair|
-        while marker_index < markers.size && markers[marker_index] <= pair.start
-          marker_index += 1
-        end
-        marker = marker_index.zero? ? nil : markers[marker_index - 1]
-        if rounds.empty? || (pair.start > finish && (marker.nil? || marker != previous_marker))
-          rounds << []
-        end
-        rounds.last << pair
+      items.sort_by(&:start).each do |pair|
+        groups << [] if pair.start > finish
+        groups.last << pair
         finish = [finish, pair.finish].max
-        previous_marker = marker
       end
-      rounds.each { |group| group.sort_by!(&:position) }
+      groups.each { |group| group.sort_by!(&:position) }
     end
 
-    # Both triggers advance the same pin. Replay only completed rounds, so
-    # later rounds cannot move a previously established size boundary.
-    def full_window(messages, completed, policy)
-      budget = policy.fetch(:full_budget_chars)
-      sizes = {}
-      completed.each do |pair|
-        sizes[pair.position] = content(messages[pair.start]).size + content(messages[pair.finish]).size
+    # Select history only at a committed boundary. Charge each record its
+    # rendered cost. Prefer complete small results to receipts.
+    def select_history(previous, history, fresh, capacity, available, policy, sizes, receipt_cost, typical_batch_cost)
+      retained = {}.compare_by_identity
+      recent = medium = 0
+      # Keep the new batch whole when possible. A batch that by itself
+      # exceeds the available input falls back to bounded individual records.
+      fresh_cost = fresh.sum { |p| sizes[p] }
+      fresh.reverse_each do |p|
+        next unless previous.key?(p)
+        if previous[p] != :record && (fresh_cost <= available || recent + sizes[p] <= available)
+          retained[p] = :full
+          recent += sizes[p]
+        elsif recent + receipt_cost[p] <= available
+          retained[p] = :record
+          recent += receipt_cost[p]
+        end
       end
-      cutoff = 0
-      protected = {}
-      chars = round_chars = 0
-      reason = nil
-      history_end = indexed = 0
-      pin = previous_end = 0
-      epoch_index = -1
-      nominal = policy[:initial_size]
-      allowance = policy[:threshold]
-      maximum = [policy[:configured_max_size], nominal].max
-      repeat_epochs = 0
-      extended = false
-      seen = {}
-      latest = {}
-      duplicates = {}
-      rounds = tool_rounds(messages, completed)
-      rounds.each do |round|
-        last = round.last.position
-        round_chars = round.sum { |pair| sizes.fetch(pair.position) }
-        chars += round_chars
-        repeats = round.filter_map do |pair|
-          repeated = seen.key?(pair.key)
-          seen[pair.key] = true
-          pair.position if repeated
-        end
-        prior_end = previous_end
-        previous_end = last
-        history_end += round.size
-        # A repeat inside the nominal part may extend the current epoch.
-        repeat_now = epoch_index >= 0 && repeats.any? { |pos| pos <= pin + nominal }
-        if repeat_now
-          extended = true
-          allowance = [nominal + policy[:repeat_increase], maximum].min
-        end
-        next unless chars > budget || last > pin + allowance
+      # Aim to admit two more typical batches between historical rewrites.
+      # The adjacent-pair exception below can borrow some of this space.
+      reserve = (2 * typical_batch_cost).clamp(capacity - capacity * 3 / 4, (capacity + 1) / 2)
+      target = capacity - reserve
+      recent_limit = (target * policy[:immediate_share]).floor
+      older = history.last(policy[:medium_calls] + policy[:full])
+      tail = older.last(policy[:full]).reverse_each
+      tail.each do |p|
+        # Permit one adjacent historical pair to borrow medium space.
+        break unless previous.key?(p) && previous[p] != :record
+        limit = p.equal?(older.last) ? capacity * 3 / 4 : recent_limit
+        break if recent + sizes[p] > limit
+        retained[p] = :full
+        recent += sizes[p]
+      end
 
-        reason = chars > budget ? :size : :count
-        # For an ordinary count overflow the previous completed round ends
-        # the epoch. A batch that straddles the limit closes as a whole.
-        at_previous = reason == :count && prior_end == pin + allowance
-        pin = at_previous ? prior_end : last
-        repeat_epochs += 1 if extended
-        epoch_index += 1
-        period = policy[:epochs_per_increase]
-        increases = period.positive? ? epoch_index / period : 0
-        nominal = [policy[:initial_size] + increases * policy[:size_increase] +
-                   repeat_epochs * policy[:repeat_increase], maximum].min
-        extended = at_previous && repeats.any? { |pos| pos <= pin + nominal }
-        allowance = extended ? [nominal + policy[:repeat_increase], maximum].min : nominal
-        oldest = [cutoff + 1, pin - policy[:full] + 1].max
-        fresh = round
-        chars = fresh.sum { |pair| sizes[pair.position] }
-        first = fresh.first.position
-        j = history_end - fresh.size - 1
-        while j >= 0
-          position = completed[j].position
-          break if position < oldest || chars + sizes[position] > budget
-          chars += sizes[position]
-          first = position
-          j -= 1
-        end
-        cutoff = first - 1
-        while indexed < history_end && completed[indexed].position <= pin
-          pair = completed[indexed]
-          duplicates[pair.key] = pair.position if latest.key?(pair.key)
-          latest[pair.key] = pair.position
-          indexed += 1
-        end
-        protected = {}
-        duplicates.values.sort.reverse_each do |position|
-          next if position > cutoff || chars + sizes[position] > budget
-          protected[position] = true
-          chars += sizes[position]
-        end
+      # Reserve medium space before lending spare capacity to the recent tail.
+      candidates = older.reverse.select { |p| previous.key?(p) && !retained.key?(p) }
+      # Give useful recovery pointers a small first claim; unused space
+      # immediately returns to exact results. Avoid spending it on a receipt
+      # for a pair that could be cheaper to keep verbatim.
+      pointer_budget = [target - recent_limit, 0].max / 5
+      candidates.each do |p|
+        next if sizes[p] <= policy[:small_result_tokens]
+        charge = receipt_cost[p]
+        next if medium + charge > pointer_budget || recent + medium + charge > target
+        retained[p] = :record
+        medium += charge
       end
-      {active: !reason.nil?, cutoff: cutoff, protected: protected, chars: chars,
-       reason: reason, round_chars: round_chars, pinned_total: pin,
-       epoch_index: epoch_index, epoch_size: allowance, nominal_size: nominal}
+      candidates.each do |p|
+        next if previous[p] == :record || sizes[p] > policy[:small_result_tokens] || recent + medium + sizes[p] > target
+        retained[p] = :exact
+        medium += sizes[p]
+      end
+      tail.each do |p|
+        next if retained.key?(p)
+        break unless previous.key?(p) && previous[p] != :record
+        break if recent + medium + sizes[p] > target
+        retained[p] = :full
+        recent += sizes[p]
+      end
+      candidates.each do |p|
+        next if retained.key?(p) || recent + medium + receipt_cost[p] > target
+        retained[p] = :record
+        medium += receipt_cost[p]
+      end
+      [retained, recent + medium]
+    end
+
+    # Full and exact both render the original call and output.
+    def projection_changed?(previous, selection)
+      return true if previous.size != selection.size
+      selection.any? do |pair, state|
+        old = previous[pair]
+        old.nil? || (old == :record) != (state == :record)
+      end
+    end
+
+    # Keep one immutable warning at the first gap and a second, bounded
+    # checkpoint near the latest edit. Neither depends on live call counts.
+    def checkpoint(epoch, position, total, selection, previous)
+      changed = previous.keys.select do |p|
+        !selection.key?(p) || (selection[p] == :record && previous[p] != :record)
+      end
+      compacted = 2 * selection.count { |_, state| state == :record }
+      removed = 2 * (total - selection.size)
+      text = "At this boundary: #{position} completed tool outputs, #{epoch} epochs.\n" \
+             "Compacted tool messages: #{compacted}\nRemoved tool messages: #{removed}"
+      text = "#{Chat::EPOCH_TOOL_COMPACTATION_NOTICE[:content]}\n#{text}" if epoch == 1
+      anchor = epoch == 1 ? changed.map(&:start).min : changed.map(&:start).max
+      [anchor, {role: TOOL_COMPACTION_ROLE, content: text}]
     end
 
     def compact(messages, policy)
-      total = messages.count { |msg| role(msg) == 'function_call_output' }
-      return messages if policy[:initial_size].zero?
-      return messages if policy[:full].zero? && policy[:base_compacted].zero?
-      completed = pairs(messages)
-      window = full_window(messages, completed, policy)
-      return messages unless window[:active]
-      boundary = window[:pinned_total]
-      growth = (window[:nominal_size] - policy[:initial_size]) * policy[:compacted_growth_ratio]
-      medium = policy[:base_compacted] + growth.round
-      medium = medium.clamp(policy[:base_compacted], [policy[:configured_max_compacted], policy[:base_compacted]].max)
-
-      full_after = window[:cutoff]
-      protected = window[:protected]
-      changes = {}
-      compacted = removed = 0
-      completed.each do |pair|
-        break if pair.position > full_after
-        next if protected.key?(pair.position)
-        if pair.position <= full_after - medium
-          replacement = nil
-          removed += 2
-        elsif oversized?(pair, messages, policy[:max_chars])
-          replacement = record(pair, policy[:max_chars])
-          compacted += 2
-        else
+      return messages if policy[:initial_size] == 0
+      projection_id = SecureRandom.uuid
+      items = pairs(messages)
+      paired_indices = {}
+      sizes = {}.compare_by_identity
+      items.each do |p|
+        paired_indices[p.start] = paired_indices[p.finish] = true
+        sizes[p] = cost(messages[p.start]) + cost(messages[p.finish])
+      end
+      overhead = policy.fetch(:request_overhead_tokens)
+      fixed = [0]
+      messages.each_with_index do |message, i|
+        fixed << fixed.last + (paired_indices[i] ? 0 : cost(message))
+      end
+      ceiling = policy[:input_ceiling]
+      if fixed.last + overhead > ceiling
+        raise ArgumentError, "Tool compaction: fixed prompt estimates #{fixed.last} tokens plus reserved overhead #{overhead}; input ceiling #{ceiling}"
+      end
+      # Allow for the notice, envelope and rounding. Small prompts that
+      # already fit don't need a notice or this reserve.
+      reserve = 384
+      first_checkpoint = latest_checkpoint = nil
+      receipts = Hash.new { |h,p| h[p] = record(p, policy[:max_chars]) }.compare_by_identity
+      receipt_cost = Hash.new { |h,p| h[p] = cost(receipts[p]) }.compare_by_identity
+      active = policy[:initial_tool_tokens]
+      pin = epochs = used = 0
+      reason = :initial
+      retained = {}.compare_by_identity
+      history = []
+      past_volume = 0
+      last_growth_at = nil
+      batch_costs = []
+      typical_batch_cost = 0
+      last_review = 0
+      groups = batches(items)
+      by_finish = groups.to_h { |group| [group.last.finish, group] }
+      fresh = []
+      messages.each_index do |i|
+        fixed_here = fixed[i + 1] + overhead
+        group = by_finish[i]
+        unless group
+          # Replay pressure from ordinary messages at the offset where it
+          # first arose. A later tool result must preserve this boundary.
+          next if paired_indices[i] || history.empty?
+          next if used + fixed_here <= ceiling - (epochs.zero? ? 0 : reserve)
+          available = [ceiling - fixed_here - reserve, 0].max
+          selection, used = select_history(retained, history.take(history.size - fresh.size), fresh,
+                                           [active, available].min, available, policy, sizes, receipt_cost, typical_batch_cost)
+          if projection_changed?(retained, selection)
+            reason = :input
+            pin = last_review = history.last.position
+            epochs += 1
+            latest_checkpoint = checkpoint(epochs, pin, history.size, selection, retained)
+            first_checkpoint ||= latest_checkpoint
+          end
+          retained = selection
           next
         end
-        changes[pair.start] = nil
-        changes[pair.finish] = replacement
+        fresh = group
+        available = [ceiling - fixed_here - reserve, 0].max
+        capacity = [active, available].min
+        incoming = group.sum { |p| sizes[p] }
+        batch_costs << incoming
+        batch_costs.shift if batch_costs.size > 5
+        typical_batch_cost = batch_costs.sort[(batch_costs.size - 1) / 2]
+        candidate = used + incoming
+        if candidate > capacity
+          # Only completed earlier work earns growth. A single huge new
+          # result cannot raise its own allowance. Growth slows with age.
+          base = policy[:initial_tool_tokens]
+          credit = [past_volume, Integer.sqrt(base * past_volume)].min
+          earned = [base + credit, available].min
+          if earned > active
+            active = earned
+            capacity = active
+            last_growth_at = group.last.position
+          end
+        end
+        past_volume += incoming
+
+        limit = last_review.zero? ? policy[:threshold] : policy[:initial_size]
+        count_due = limit && group.last.position - last_review > limit
+        group.each { |p| retained[p] = :full }
+        used = candidate
+        if candidate > capacity || count_due
+          last_review = group.last.position
+          selection, charge = select_history(retained, history, group, capacity, available, policy, sizes, receipt_cost, typical_batch_cost)
+          if projection_changed?(retained, selection)
+            reason = candidate > capacity ? :size : :count
+            epochs += 1
+            pin = group.last.position
+            latest_checkpoint = checkpoint(epochs, pin, history.size + group.size, selection, retained)
+            first_checkpoint ||= latest_checkpoint
+          end
+          retained, used = selection, charge
+        end
+        history.concat(group)
       end
-      return messages if changes.empty?
-      Log.medium(
-        "Tool compaction: epoch=#{window[:epoch_index]} pinned_total=#{boundary} " \
-        "live_calls=#{total - boundary}/#{window[:epoch_size]} " \
-        "full_before_epoch=#{policy[:full]} medium_window=#{medium} " \
-        "compacted_messages=#{compacted} removed_messages=#{removed} " \
-        "protected_calls=#{protected.size} boundary_reason=#{window[:reason]} " \
-        "full_chars=#{window[:chars]} full_budget_chars=#{policy[:full_budget_chars]} " \
-        "newest_round_chars=#{window[:round_chars]}"
-      )
-      notice = Chat::EPOCH_TOOL_COMPACTATION_NOTICE.merge(content:
-        "#{Chat::EPOCH_TOOL_COMPACTATION_NOTICE[:content]}\nCompacted tool messages: #{compacted}\nRemoved tool messages: #{removed}")
-      rebuild(messages, completed, changes, notice)
+
+      changes = {}
+      removed = replaced = exact = recent = receipt_tokens = 0
+      items.each do |p|
+        if policy[:trace]
+          Log.medium "Tool compaction pair: projection=#{projection_id} position=#{p.position} id=#{p.call['id']} tool=#{p.call['name']} state=#{retained.fetch(p, :removed)} pair_est=#{sizes[p]}"
+        end
+        case retained[p]
+        when :full then recent += sizes[p]
+        when :exact then exact += sizes[p]
+        else
+          changes[p.start] = nil
+          if retained[p] == :record
+            changes[p.finish] = receipts[p]
+            replaced += 2
+            receipt_tokens += receipt_cost[p]
+          else
+            changes[p.finish] = nil
+            removed += 2
+          end
+        end
+      end
+      checkpoints = [first_checkpoint, latest_checkpoint].compact.uniq
+      estimate = fixed.last + overhead + used + checkpoints.sum { |_, notice| cost(notice) }
+      raise ArgumentError, "Tool compaction: estimated input #{estimate} exceeds ceiling #{ceiling} including notice" if estimate > ceiling
+      Log.medium("Tool compaction: epoch=#{epochs} pinned_total=#{pin} live_calls=#{items.size - history.count { |p| p.position <= pin }} " \
+        "boundary_reason=#{reason} projection=#{projection_id} context_tokens=#{policy[:context_tokens]} input_ceiling=#{ceiling} " \
+        "output_reserve=#{policy[:output_reserve]} input_target=#{policy[:input_target]} past_tool_est=#{past_volume} typical_batch_est=#{typical_batch_cost} last_growth_at=#{last_growth_at || 'none'} request_overhead_tokens=#{overhead} fixed_prompt_est=#{fixed.last} active_tool_target=#{active} full_est=#{recent} " \
+        "exact_medium_est=#{exact} receipt_est=#{receipt_tokens} prompt_est=#{estimate - overhead} estimated_with_reserve=#{estimate} " \
+        "compacted_messages=#{replaced} removed_messages=#{removed}")
+      changes.empty? ? messages : rebuild(messages, items, changes, checkpoints)
     end
 
-    def rebuild(messages, completed, changes, notice)
-      first = changes.keys.min
-      marker = (first - 1).downto(0).find { |i| role(messages[i]) == 'meta' }
-      anchor = marker ? marker + 1 : first
-      # Preserve identity if preparation messages follow a leading meta.
-      (anchor...first).each do |i|
-        anchor = i + 1 if %w[system developer agent].include?(role(messages[i]))
-      end
-
-      # A retained sibling can straddle a removed call in a parallel batch.
-      # Place the notice before the batch and flush records after its results.
+    def rebuild(messages, completed, changes, checkpoints)
+      # Move each notice before any surviving parallel call it would split.
       events = {}
       completed.each do |pair|
         next if changes.key?(pair.start)
@@ -346,16 +401,18 @@ module Chat
       end
       open = 0
       safe = 0
-      (0...anchor).each do |i|
+      notices = Hash.new { |h,k| h[k] = [] }
+      anchors = checkpoints.group_by(&:first)
+      (0..anchors.keys.max).each do |i|
+        anchors[i]&.each { |_, notice| notices[safe] << notice }
         open += events.fetch(i, 0)
         safe = i + 1 if open.zero?
       end
-      anchor = safe
       open = 0
       pending = []
       result = []
       messages.each_with_index do |msg, i|
-        result << notice if i == anchor
+        result.concat(notices[i]) if notices.key?(i)
         open += events.fetch(i, 0)
         if changes.key?(i)
           pending << changes[i] if changes[i]
