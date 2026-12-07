@@ -565,9 +565,14 @@ module LLM
 
         scope = reasoning_scope(options)
         projection = serialization_prompt(messages, scope, options)
-        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, save_file: save_file)
+        projection_feedback = nil
+        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, save_file: save_file) do |source, settings|
+          projection_feedback = Chat::ContextProjection::Feedback.new(scope, messages, source, options, settings)
+        end
         formatted_prompt = serialize_prompt(prompt)
         tools = tools(formatted_prompt, options)
+        projection_feedback&.bind_schema(tools)
+        projection_feedback&.observe_request(scope, save_file, prompt, formatted_prompt, tools)
         Log.medium pre_message + "Tools: #{Log.fingerprint tools.keys}" if tools
 
         request_context = RequestContext.augment(request_context, backend: (self::TAG rescue nil), model: options[:model])
@@ -620,6 +625,7 @@ module LLM
         replay = capture_reasoning(response)
         if log_response
           meta = self.update_meta response, current_meta
+          projection_feedback&.record(meta, response, prompt)
           meta['reas'] = reasoning if reasoning
           meta['timestamp'] = timestamp
         end

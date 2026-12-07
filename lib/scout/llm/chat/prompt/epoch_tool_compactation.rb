@@ -68,7 +68,9 @@ module Chat
       # Ollama forwards additional fields from the Scout tool-output envelope.
       output_envelope = setting(:tool_output_envelope, false) if output_envelope.nil?
       trace = setting(:tool_compaction_trace, false) if trace.nil?
-      {output_envelope: %w[1 true yes].include?(output_envelope.to_s.downcase), reasoning_tokens: reasoning, request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
+      {output_envelope: %w[1 true yes].include?(output_envelope.to_s.downcase), reasoning_tokens: reasoning, 
+       request_overhead_tokens: overhead, trace: %w[1 true yes].include?(trace.to_s.downcase), 
+       context_tokens: tokens, output_reserve: reserve, input_target: target, input_ceiling: ceiling, immediate_share: share,
        max_chars: chars, small_result_tokens: small, initial_tool_tokens: start,
        threshold: count.call(:threshold, nil), initial_size: count.call(:initial_size, nil),
        full: count.call(:full, 24), medium_calls: count.call(:configured_max_compacted,
@@ -190,6 +192,7 @@ module Chat
 
     # Replay is attached by Backend::Serialization before prompt strategies.
     # These keys describe ownership in Scout and do not reach the provider.
+    PRESSURE_PERCENT = 85
     NOTICE_RESERVE = 384
     REPLAY_KEYS = %i[_round _round_size _reasoning].flat_map { |k| [k, k.to_s] }.freeze
 
@@ -200,10 +203,32 @@ module Chat
 
     # Estimate the output passed to the backend without serializing the
     # already-encoded Scout envelope again. Keep arguments conservatively sized.
-    def output_cost(pair, policy)
-      output = pair.output
+    def output_cost(pair, policy, output = pair.output)
       fields = policy[:output_envelope] ? output : output.slice('content', 'name')
       cost(fields.merge('role' => 'tool', 'tool_call_id' => call_id(output)))
+    end
+
+    # When a completed batch cannot fit even after releasing older tool
+    # history, keep the call and a bounded excerpt of its actual tool result.
+    # Work on the request copy only. Never present an excerpt as complete JSON.
+    def preview_output(pair, limit, repetitions)
+      output = pair.output
+      return unless output.key?('content')
+      body = output['content']
+      body = JSON.generate(body) unless body.is_a?(String)
+      marker = "\n[... omitted ...]\n"
+      remaining = limit - marker.size
+      return unless remaining.positive? && body.size > limit
+      head = remaining / 2
+      excerpt = body[0, head] + marker + body[-(remaining - head), remaining - head]
+      lines = ["[Scout: tool completed. Output excerpt from #{body.size} characters.]"]
+      if repetitions > 1
+        lines << "[Same tool and arguments ran #{repetitions} times consecutively. Inspect the result before retrying.]"
+      end
+      step = output['step']
+      lines << "Full output job: #{step}" if step.is_a?(String) && !step.empty? && step.size <= limit
+      lines << excerpt
+      output.slice('id', 'call_id', 'tool_use_id', 'name').merge('content' => lines.join("\n"))
     end
 
     def round_id(message)
@@ -434,6 +459,8 @@ module Chat
         fixed << fixed.last + (paired_indices[i] ? 0 : plain_cost(message))
       end
       ceiling = policy[:input_ceiling]
+      pressure_threshold = (ceiling * PRESSURE_PERCENT + 99) / 100
+      batch_input_est = nil
       if fixed.last + overhead > ceiling
         raise ArgumentError, "Tool compaction: fixed prompt estimates #{fixed.last} tokens plus reserved overhead #{overhead}; input ceiling #{ceiling}"
       end
@@ -472,6 +499,9 @@ module Chat
       groups = batches(items, messages)
       by_finish = groups.to_h { |group| [group.last.finish, group] }
       fresh = []
+      previews = {}.compare_by_identity
+      previous_call = nil
+      repeats = 0
       messages.each_index do |i|
         fixed_here = fixed[i + 1] + overhead
         replay.observe(messages[i], ceiling - fixed_here - reserve)
@@ -500,6 +530,29 @@ module Chat
         available = [ceiling - fixed_here - reserve, 0].max
         capacity = [active, available].min
         incoming = group.sum { |p| sizes[p] }
+        raw_incoming = incoming
+        streaks = {}
+        group.each do |p|
+          signature = [p.call['name'], p.call['arguments']]
+          repeats = signature == previous_call ? repeats + 1 : 1
+          previous_call = signature
+          streaks[p.position] = repeats
+        end
+        if incoming > available
+          group.sort_by { |p| [-sizes[p], p.position] }.each do |p|
+            break if incoming <= available
+            output = preview_output(p, policy[:max_chars], streaks.fetch(p.position))
+            next unless output
+            charge = plain_cost(messages[p.start]) + output_cost(p, policy, output)
+            next unless charge < sizes[p]
+            previews[p] = output
+            incoming -= sizes[p] - charge
+            sizes[p] = charge
+            replay.invalidate(round_for[p])
+            available = [ceiling - fixed[i + 1] - overhead - replay.used - reserve, 0].max
+          end
+          capacity = [active, available].min
+        end
         batch_costs << incoming
         batch_costs.shift if batch_costs.size > 5
         typical_batch_cost = batch_costs.sort[(batch_costs.size - 1) / 2]
@@ -516,17 +569,23 @@ module Chat
             last_growth_at = group.last.position
           end
         end
-        past_volume += incoming
+        past_volume += raw_incoming
 
         limit = last_review.zero? ? policy[:threshold] : policy[:initial_size]
         count_due = limit && group.last.position - last_review > limit
         group.each { |p| retained[p] = :full }
         used = candidate
-        if candidate > capacity || count_due
+        # Crossing the growing tool target can be cheap while the rest of the
+        # request is small. Review at this prefix only if input pressure also
+        # warrants it. The hard limit includes space for boundary notices.
+        batch_input_est = fixed[i + 1] + overhead + replay.used + candidate
+        size_due = candidate > available ||
+                   (candidate > capacity && batch_input_est >= pressure_threshold)
+        if size_due || count_due
           last_review = group.last.position
           selection, charge = select_history(retained, history, group, capacity, available, typical_batch_cost, costs)
           if projection_changed?(retained, selection)
-            reason = candidate > capacity ? :size : :count
+            reason = size_due ? :size : :count
             epochs += 1
             pin = group.last.position
             commit.call(retained, selection, reason, available)
@@ -539,15 +598,24 @@ module Chat
       end
 
       changes = {}
+      visible_previews = preview_tokens = 0
       removed = replaced = exact = recent = receipt_tokens = 0
       items.each do |p|
         if policy[:trace]
           envelope_delta = plain_cost(messages[p.finish]) - output_cost(p, policy)
           Log.medium "Tool compaction pair: projection=#{projection_id} position=#{p.position} id=#{p.call['id']} tool=#{p.call['name']} state=#{retained.fetch(p, :removed)} pair_est=#{sizes[p]} envelope_delta_est=#{envelope_delta}#{evictions[p]}"
         end
+        if previews.key?(p) && [:full, :exact].include?(retained[p])
+          copy = messages[p.finish].dup
+          key = copy.key?(:content) ? :content : 'content'
+          copy[key] = JSON.generate(previews[p])
+          changes[p.finish] = copy
+          visible_previews += 1
+          preview_tokens += sizes[p]
+        end
         case retained[p]
-        when :full then recent += sizes[p]
-        when :exact then exact += sizes[p]
+        when :full then recent += sizes[p] unless previews.key?(p)
+        when :exact then exact += sizes[p] unless previews.key?(p)
         else
           changes[p.start] = nil
           if retained[p] == :record
@@ -570,11 +638,19 @@ module Chat
       if replay.total.positive?
         projected, sent = project_reasoning(projected, replay.kept)
       end
+      raw_latest = fresh.sum { |p| plain_cost(messages[p.start]) + output_cost(p, policy) }
+      latest_sent = fresh.sum do |p|
+        case retained[p]
+        when :full, :exact then sizes[p]
+        when :record then receipt_cost[p]
+        else 0
+        end
+      end
       estimate = sent + fixed.last + overhead + used + checkpoints.sum { |_, notice| cost(notice) }
       raise ArgumentError, "Tool compaction: estimated input #{estimate} exceeds ceiling #{ceiling} including notice" if estimate > ceiling
       Log.medium("Tool compaction: epoch=#{epochs} pinned_total=#{pin} live_calls=#{items.size - history.count { |p| p.position <= pin }} " \
-        "boundary_reason=#{reason} projection=#{projection_id} context_tokens=#{policy[:context_tokens]} input_ceiling=#{ceiling} " \
-        "output_reserve=#{policy[:output_reserve]} input_target=#{policy[:input_target]} past_tool_est=#{past_volume} typical_batch_est=#{typical_batch_cost} last_growth_at=#{last_growth_at || 'none'} request_overhead_tokens=#{overhead} fixed_prompt_est=#{fixed.last} active_tool_target=#{active} full_est=#{recent} " \
+        "boundary_reason=#{reason} projection=#{projection_id} context_tokens=#{policy[:context_tokens]} input_ceiling=#{ceiling} pressure_threshold_est=#{pressure_threshold} last_batch_before_review_est=#{batch_input_est || 0} " \
+        "output_reserve=#{policy[:output_reserve]} input_target=#{policy[:input_target]} past_tool_est=#{past_volume} typical_batch_est=#{typical_batch_cost} last_growth_at=#{last_growth_at || 'none'} request_overhead_tokens=#{overhead} fixed_prompt_est=#{fixed.last} active_tool_target=#{active} full_est=#{recent} preview_est=#{preview_tokens} visible_output_previews=#{visible_previews} newest_batch_raw_est=#{raw_latest} newest_batch_sent_est=#{latest_sent} " \
         "reasoning_budget=#{policy[:reasoning_tokens]} reasoning_kept_est=#{sent} reasoning_total_est=#{replay.total} reasoning_dropped_est=#{replay.total - sent} reasoning_budget_dropped_est=#{replay.total - replay.used - replay.invalidated} reasoning_round_invalidated_est=#{replay.invalidated + replay.used - sent} " \
         "exact_medium_est=#{exact} receipt_est=#{receipt_tokens} prompt_est=#{estimate - overhead} estimated_with_reserve=#{estimate} " \
         "compacted_messages=#{replaced} removed_messages=#{removed}")
@@ -605,7 +681,9 @@ module Chat
       messages.each_with_index do |msg, i|
         result.concat(notices[i]) if notices.key?(i)
         open += events.fetch(i, 0)
-        if changes.key?(i)
+        if changes[i] && role(changes[i]) == 'function_call_output'
+          result << changes[i]
+        elsif changes.key?(i)
           pending << changes[i] if changes[i]
         else
           result << msg

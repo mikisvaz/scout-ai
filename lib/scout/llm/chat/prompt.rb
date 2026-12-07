@@ -1,11 +1,12 @@
 require_relative 'prompt/shorten_tools'
 require_relative 'prompt/epoch_tool_compactation'
+require_relative 'prompt/context_projection'
 require_relative 'prompt/inbox'
 
 module Chat
 
   REGISTERED_STRATEGIES = {}
-  DEFAULT_CONTEXT_STRATEGY = %w(epoch_tool_compactation inbox)
+  DEFAULT_CONTEXT_STRATEGY = %w(context_projection inbox)
   DEFAULT_SHORT_STRING_LENGTH = 200
   DEFAULT_SHORT_JSON_LENGTH = 2000
   COMPACTATION_MESSAGE='CONTEXT-COMPACTED'
@@ -42,6 +43,16 @@ module Chat
                  Chat.shorten_tools_epoch(prompt)
                when 'shorten_tools_epoch_increment'
                  Chat.shorten_tools_epoch_increment(prompt)
+               when 'context_projection', :context_projection
+                 projection = IndiferentHash.pull_keys options, :tool_compactation
+                 projection.keys_to_sym!
+                 requested_output = %i[max_output_tokens max_completion_tokens max_tokens].filter_map { |k| options[k] }.map(&:to_i).max
+                 if requested_output && !projection.key?(:output_reserve)
+                   defaults = ContextProjection.policy(**projection)
+                   projection[:output_reserve] = [requested_output, defaults[:reserve]].max
+                 end
+                 feedback = yield(prompt, projection) if block_given?
+                 ContextProjection.project(prompt, feedback: feedback, **projection)
                when 'epoch_tool_compactation', :epoch_tool_compactation
                  tool_compaction = IndiferentHash.pull_keys options, :tool_compactation
                  tool_compaction.keys_to_sym!
