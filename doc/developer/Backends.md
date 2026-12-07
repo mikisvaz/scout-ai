@@ -217,9 +217,9 @@ pins it per backend.
   `parameters`; no `function:` nesting); `type: 'function'` is rewritten to
   `type: 'custom'`. Tool outputs go back as a user-role
   `tool_result` content block, not an assistant `tool_calls` message.
-- **Usage meta**: `input_tokens`/`output_tokens` → `pt`/`ct`,
-  `cache_read_input_tokens` → `cct`, `cache_creation_input_tokens` → `cwt`;
-  `tt` is computed (input+output).
+- **Usage meta**: `pt` is total input (`input_tokens` plus separate cache reads
+  and writes); `output_tokens` → `ct`, `cache_read_input_tokens` → `cct`,
+  `cache_creation_input_tokens` → `cwt`; `tt` is computed (total input+output).
 - **Images**: `LLM::Anthropic` defines no image handling of its own, so it
   inherits the default `input_image` shape — there is **no** Anthropic
   base64 `image` block. `embed_query` raises

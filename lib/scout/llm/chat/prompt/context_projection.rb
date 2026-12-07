@@ -2,6 +2,7 @@ require 'json'
 require 'digest'
 require_relative 'epoch_tool_compactation'
 require_relative 'context_projection_diagnostics'
+require_relative 'context_projection_calibration'
 
 module Chat
   module ContextProjection
@@ -46,7 +47,7 @@ module Chat
                reasoning_tokens: nil, recent_rounds: nil, recent_tokens: nil, max_chars: nil,
                safety_margin: nil, estimate_bias: 0, trace: nil,
                trigger_ratio: nil, recover_ratio: nil, hard_ratio: nil,
-               emergency_recover_ratio: nil, gain_ratio: nil, epoch_rounds: nil, **legacy)
+               emergency_recover_ratio: nil, gain_ratio: nil, epoch_rounds: nil, calibration_window: nil, **legacy)
       trace= true
       unknown = legacy.keys - LEGACY_OPTIONS
       raise ArgumentError, "Unknown projection options #{unknown.inspect}" unless unknown.empty?
@@ -64,14 +65,20 @@ module Chat
         raise ArgumentError, 'invalid projection settlement ratios'
       end
       reserve = Integer(output_reserve || ToolCompaction.setting(:tool_output_reserve, [(window * 0.08).ceil.clamp(512, 8192), window / 4].min))
-      overhead = Integer(request_overhead_tokens || ToolCompaction.setting(:tool_request_overhead_tokens, [(window * 0.04).ceil, 4096].min))
-      safety = Integer(safety_margin || [(window * 0.02).ceil, 4096].min)
       bias = Integer(estimate_bias)
       raise ArgumentError, 'estimate_bias outside calibration range' unless (-window / 10..0).cover?(bias)
       # In epoch mode the operating target is a preference, not the physical guard.
       # Keep the older adaptive policy available for controlled comparisons.
       epoch = Integer(epoch_rounds || ENV.fetch('TOOL_PROJECTION_EPOCH_ROUNDS', window >= 100_000 ? '20' : '0'))
       raise ArgumentError, 'epoch_rounds must be nonnegative' if epoch.negative?
+      # A conservative initial correction, independent of the current tool
+      # registry. The fixed uncertainty floor is separate from epoch flexibility.
+      cold_overhead = epoch.positive? ? [(window * 0.12).ceil, 16_000].min : [(window * 0.04).ceil, 4096].min
+      cold_safety = epoch.positive? ? [(window * 0.08).ceil, 10_000].min : [(window * 0.02).ceil, 4096].min
+      overhead = Integer(request_overhead_tokens || ToolCompaction.setting(:tool_request_overhead_tokens, cold_overhead))
+      safety = Integer(safety_margin || cold_safety)
+      calibration_window = Integer(calibration_window || ENV.fetch('TOOL_PROJECTION_CALIBRATION_WINDOW', '4'))
+      raise ArgumentError, 'calibration_window must be nonnegative' if calibration_window.negative?
       preferred = Integer(input_target || ToolCompaction.setting(:tool_input_target, epoch.positive? ? (window * 0.80).floor : window))
       raise ArgumentError, 'input_target must be positive' unless preferred.positive?
       ceiling = window - reserve - safety
@@ -88,7 +95,7 @@ module Chat
        hard: (capacity * hard).floor, emergency_recover: (capacity * emergency_recover).floor, trace: %w[1 true yes].include?(trace.to_s.downcase),
        trigger: (capacity * trigger).floor, recover: (capacity * recover).floor, gain: (capacity * gain).ceil,
        recent_rounds: rounds, recent_tokens: suffix, reasoning: reasoning, chars: chars,
-       epoch_rounds: epoch, input_target: preferred, operating: operating, input_ceiling: ceiling}
+       epoch_rounds: epoch, input_target: preferred, operating: operating, input_ceiling: ceiling, calibration_window: calibration_window}
     end
 
     def field(m, k)
@@ -196,7 +203,8 @@ module Chat
         next if following && owners.key?(m) && owners[m] == owners[following]
         next if i < finish || (owner && following && owner == field(following, :_round))
         if following && !owner && !field(following, :_round)
-          next if role(m) == 'meta' || (role(m) == 'assistant' && role(following) == 'function_call')
+          next if role(m) == 'meta' || (role(m) == 'assistant' && role(following) == 'function_call' &&
+                                      !owners.key?(m) && !owners.key?(following))
         end
         raw = messages[start..i]
         pairs = (start..i).filter_map do |output_index|
@@ -294,6 +302,16 @@ module Chat
           @bursts << round.cost
           @bursts.shift if @bursts.size > 24
         end
+        review(round, inference)
+      end
+
+      # An inference can return no owner messages. A later request at the same
+      # logical position may still need the physical guard after learning pt.
+      def recheck_capacity
+        review(@history.last, false) if @total > @p[:capacity] && @history.any?
+      end
+
+      def review(round, inference)
         return append_epoch(round, inference) if @p[:epoch_rounds].positive?
 
         p90 = @bursts.sort[(@bursts.size * 0.9).ceil - 1].to_i
@@ -575,97 +593,38 @@ module Chat
       end
     end
 
-    # Measurements travel with the canonical chat's ordinary meta rows. Reapply a
-    # measurement only *after* its measured prefix, including after chat reload.
-    class Feedback
-      attr_accessor :projected, :diagnostics_plan
-      attr_reader :samples, :schema_floor, :owners
-
-      def initialize(scope, canonical, source, options, settings)
-        directives = source.select { |m| %w[tool association kb mcp introduce clear_tools websearch].include?(ContextProjection.role(m)) }
-        supplied = schemas(options[:tools] || options['tools'])
-        @schema_floor = supplied.empty? ? 0 : (supplied.to_json.bytesize / 3.5).ceil
-        @key = Digest::SHA256.hexdigest([scope, directives, supplied, settings.sort_by { |k, _| k.to_s }].to_json)
-        @owners = ContextProjection.ownership(canonical)
-        @at = source.size
-        @samples = []
-        canonical.each do |m|
-          next unless ContextProjection.role(m) == 'meta'
-          content = ContextProjection.field(m, :content).to_s
-          next unless content.include?(@key)
-          value = content[/\bprojection_sample=([0-9a-f]{64}\/[0-9a-f]{64}\/\d+\/-?\d+)(?:\s|$)/, 1]
-          key, schema, at, delta = value.to_s.split('/')
-          next unless key == @key && schema.to_s.match?(/\A[0-9a-f]{64}\z/) &&
-            at.to_s.match?(/\A\d+\z/) && delta.to_s.match?(/\A-?\d+\z/)
-          @samples << [at.to_i, delta.to_i, schema]
-        end
-        @samples.sort_by!(&:first)
-      end
-
-      def schemas(tools)
-        definitions = tools.respond_to?(:values) ? tools.values : Array(tools)
-        definitions.map { |d| d.is_a?(Array) ? d.last : d }
-      end
-
-      def bind_schema(tools)
-        @schema = Digest::SHA256.hexdigest(schemas(tools).to_json)
-      end
-
-      def observe_request(scope, save_file, final_view, formatted_prompt, tools)
-        @diagnostic_trace = Diagnostics.request(scope, save_file, final_view, formatted_prompt, tools, diagnostics_plan)
-      end
-
-      def record(meta, response, final_view)
-        Diagnostics.usage(@diagnostic_trace, meta, response,
-                          calibration_eligible: !!(@schema && projected && projected == final_view))
-        return unless @schema && projected && projected == final_view
-        usage = response['usage'] || response[:usage] || {}
-        tokens = meta['pt'] || meta[:pt]
-        return unless tokens && tokens.to_i.positive?
-        # Anthropic reports cached input separately from ordinary input tokens.
-        extra = %w[cache_creation_input_tokens cache_read_input_tokens].sum { |k| usage[k].to_i }
-        delta = tokens.to_i + extra - ContextProjection.size(projected)
-        meta['projection_sample'] = [@key, @schema, @at, delta].join('/')
-      end
-    end
-
-    def project(messages, feedback: nil, **options)
-      return messages if options[:initial_size].to_s == '0'
-      options = options.dup
-      explicit_overhead = options[:request_overhead_tokens] || ToolCompaction.setting(:tool_request_overhead_tokens, nil)
+    # Keep protocol grouping in the metadata-free logical view, with ownership
+    # derived from the same input. A meta marks the request *before* its owners.
+    # Never infer a residual from a future settlement or from the response body.
+    def reconstruct(messages, **options)
       base = policy(**options)
-      if feedback && !explicit_overhead && feedback.schema_floor > base[:overhead]
-        base = policy(**options.merge(request_overhead_tokens: feedback.schema_floor))
-      end
+      calibration = Calibration.new(base, options)
       p = base
       planner = Planner.new(p)
-      samples = feedback ? feedback.samples : []
-      cursor = 0
+      history, markers = Calibration.partition(messages)
+      groups = rounds(history, ownership(messages))
       position = 0
-      residuals = []
-      schema = nil
-      groups = feedback ? rounds(messages, feedback.owners) : rounds(messages)
       groups.each do |round|
-        while cursor < samples.size && samples[cursor].first <= position
-          _, delta, measured_schema = samples[cursor]
-          residuals.clear unless schema == measured_schema
-          schema = measured_schema
-          residuals << delta
-          residuals.shift if residuals.size > 32
-          sorted = residuals.sort
-          median = sorted[sorted.size / 2]
-          overhead = explicit_overhead ? Integer(explicit_overhead) : [median, 0].max
-          bias = sorted.size >= 4 && !explicit_overhead ? median.clamp(-base[:context] / 10, 0) : 0
-          margin = options.fetch(:safety_margin, [base[:safety], sorted.last - overhead - bias].max)
-          p = policy(**options.merge(request_overhead_tokens: overhead, safety_margin: margin, estimate_bias: bias))
-          planner.update_policy(p)
-          cursor += 1
-        end
+        p = calibration.apply(markers.delete(position), planner, p)
         planner.append(round)
         position += round.raw.size
       end
+      # A final/orphan meta can be followed by a request with no new rows.
+      final_markers = markers.delete(position)
+      p = calibration.apply(final_markers, planner, p)
+      planner.recheck_capacity if final_markers
+      # Markers inside overlapping or incomplete protocol spans are not aligned
+      # to a reconstructed request. They must not be used for learning.
+      calibration.unaligned(markers.values.flatten(1))
+      {planner: planner, policy: p, groups: groups, calibration: calibration}
+    end
+
+    def project(messages, save_file: nil, **options)
+      return messages if options[:initial_size].to_s == '0'
+      replay = reconstruct(messages, **options)
+      planner, p, groups, calibration = replay.values_at(:planner, :policy, :groups, :calibration)
       view = Chat.setup(planner.finish)
-      feedback.projected = view.dup if feedback
+      residuals = calibration.selected(planner.events.size).map { |sample| sample[:residual] }
       if Diagnostics.enabled?
         begin
           raw_est = groups.sum(&:cost)
@@ -683,9 +642,11 @@ module Chat
                   recent_rounds: p[:recent_rounds], recent_tokens: p[:recent_tokens], reasoning_budget: p[:reasoning],
                   overhead: p[:overhead], bias: p[:bias], safety: p[:safety],
                   samples: residuals.size, residual_min: residuals.min, residual_max: residuals.max,
-                  residual_median: residuals.empty? ? nil : residuals.sort[residuals.size / 2]}
+                  residual_median: calibration.median(residuals), calibration: calibration.summary(planner.events.size),
+                  physical_headroom_est: p[:capacity] - planner.total,
+                  operational_headroom_est: p[:operating] - planner.total}
           Diagnostics.emit('plan', plan)
-          feedback.diagnostics_plan = plan.merge(events: planner.events) if feedback
+          Diagnostics.observe(save_file, view, plan.merge(events: planner.events), calibration.last_observation)
         rescue StandardError => e
           Diagnostics.emit('diagnostics_error', {stage: 'plan', error_class: e.class.name})
         end

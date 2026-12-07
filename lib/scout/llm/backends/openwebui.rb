@@ -43,6 +43,14 @@ module LLM
       parameters[:model] ||= model
       parameters[:tools] = format_tool_definitions(tools) if tools && tools.any?
       parameters[:messages] = messages
+      payload = parameters.to_json
+
+      Log.medium "OpenWebUI payload: " \
+        "bytes=#{payload.bytesize} " \
+        "messages=#{messages.size} " \
+        "message_bytes=#{messages.to_json.bytesize} " \
+        "tools_bytes=#{parameters[:tools].to_json.bytesize} " \
+        "sha256=#{Digest::SHA256.hexdigest(payload)}"
 
       headers = IndiferentHash.setup({ 'Authorization' => "Bearer #{key}", 'Content-Type' => 'application/json'})
       Misc.insist([0.5, 2, 10, 60]) do
@@ -51,7 +59,7 @@ module LLM
                      request_options = {
                        method: :post,
                        url: url,
-                       payload: parameters.to_json,
+                       payload: payload,
                        headers: headers
                      }
 
@@ -59,7 +67,14 @@ module LLM
                      request_options[:open_timeout] = timeout.to_i if timeout
                      request_options[:read_timeout] = timeout.to_i if timeout
                      request_options[:verify_ssl] = false
-                     RestClient::Request.execute(**request_options)
+                     begin
+                       RestClient::Request.execute(**request_options)
+                     rescue RestClient::ExceptionWithResponse => e
+                       Log.warn "OpenWebUI HTTP #{e.response.code}"
+                       Log.warn "OpenWebUI error: #{e.response.body}"
+                       Open.write('/tmp/payload.json', payload)
+                       raise e
+                     end
                    else
                      raise 'Get not supported'
                    end

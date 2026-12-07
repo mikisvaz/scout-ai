@@ -23,7 +23,7 @@ class TestContextProjectionDiagnostics < Test::Unit::TestCase
                      D.snapshot({input: [a], instructions: 'y'}))[:envelope_changed])
   end
 
-  def test_request_events_usage_and_schema_changes
+  def test_projected_prefix_and_retrospective_usage
     rows = [{role: :user, content: 'test'}]
     old_env = ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS']
     ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = '1'
@@ -31,20 +31,25 @@ class TestContextProjectionDiagnostics < Test::Unit::TestCase
     logs = []
     Log.define_singleton_method(:medium) { |s| logs << s.to_s }
     key = "test-diagnostics-#{object_id}"
-    events = [{kind: 'settle', at_round: 1}]
-    trace = D.request('scope', key, rows, rows, {a: 1}, {input_est: 100, events: events})
-    D.usage(trace, {'pt'=>110, 'cct'=>80}, {'usage'=>{}}, calibration_eligible: true)
-    trace = D.request('scope', key, rows, rows, {a: 2}, {input_est: 100, events: events})
-    prefix = JSON.parse(logs.last.split('Context projection prefix: ', 2).last)
-    assert_equal true, prefix['tools_changed']
+    plan = {events: [{kind: 'settle', at_round: 1}]}
+    D.observe(key, rows, plan)
+    observation = {inference_id: 'test-1', prompt_tokens: 110, cached_tokens: 80,
+                   completion_tokens: 10, input_est: 100, configured_context: 1000,
+                   output_reserve: 100, input_ceiling: 800, calibration_eligible: true}
+    D.observe(key, rows, plan, observation)
+    prefix = JSON.parse(logs.find_all { |s| s.include?('Context projection prefix: ') }.last.split('Context projection prefix: ', 2).last)
+    assert_equal 'projected_history', prefix['stage']
+    assert_nil prefix['tools_changed']
+    assert_nil prefix['serialized']
     assert_equal 0, prefix['new_events_count']
     assert_equal 1, prefix['common_events']
-    assert_equal 80, prefix['previous_cached_tokens']
-    D.usage(trace, {'pt'=>115, 'cct'=>20}, {'usage'=>{}})
     usage = JSON.parse(logs.last.split('Context projection usage: ', 2).last)
-    assert_equal(-60, usage['cached_delta'])
-    assert_equal 95, usage['uncached_tokens']
-    assert_equal(-15, usage['estimate_error'])
+    assert_equal 'retrospective', usage['stage']
+    assert_equal 30, usage['uncached_tokens']
+    assert_equal(-10, usage['estimate_error'])
+    assert_equal 'test-1', usage['inference_id']
+    D.observe(key, rows, plan, observation)
+    assert_equal 1, logs.count { |s| s.include?('Context projection usage: ') }
     assert_not_include logs.join, '"content":"test"'
   ensure
     ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = old_env
@@ -61,16 +66,14 @@ class TestContextProjectionDiagnostics < Test::Unit::TestCase
     ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = '0'
     baseline = P.project(rows, **options)
     ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = '1'
-    feedback = P::Feedback.new('scope', rows, rows, {}, options)
-    assert_equal baseline, P.project(rows, feedback: feedback, **options)
-    assert_operator feedback.diagnostics_plan[:rewrites], :>, 0
-    assert_operator feedback.diagnostics_plan[:net_reclaimed_est], :>, 0
+    assert_equal baseline, P.project(rows, **options)
+    replay = P.reconstruct(rows, **options)
+    assert_operator replay[:planner].reviews, :>, 0
+    assert_operator replay[:groups].sum(&:cost) - replay[:planner].total, :>, 0
     big = [{role: :function_call, content: {id: 'big', name: 'test', arguments: {}}.to_json},
            {role: :function_call_output, content: {id: 'big', content: 'x'*90000}.to_json}]
-    feedback = P::Feedback.new('scope', big, big, {}, options)
-    P.project(big, feedback: feedback, **options)
-    assert_operator feedback.diagnostics_plan[:previews], :>, 0
-    assert(feedback.diagnostics_plan[:events].any? { |event| event[:kind] == 'preview' && event[:reclaimed] > 0 })
+    replay = P.reconstruct(big, **options)
+    assert(replay[:planner].events.any? { |event| event[:kind] == 'preview' && event[:reclaimed] > 0 })
   ensure
     ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = old_env
   end

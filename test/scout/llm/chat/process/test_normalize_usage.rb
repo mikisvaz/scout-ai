@@ -63,9 +63,9 @@ class TestNormalizeUsage < Test::Unit::TestCase
       "cache_creation_input_tokens" => 50
     }
     result = Chat.normalize_usage(usage)
-    assert_equal 500, result['pt']
+    assert_equal 700, result['pt']
     assert_equal 200, result['ct']
-    assert_equal 700, result['tt']
+    assert_equal 900, result['tt']
     assert_equal 150, result['cct']
     assert_equal 50, result['cwt']
     assert_nil result['rt']

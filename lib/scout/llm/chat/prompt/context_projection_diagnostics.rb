@@ -97,77 +97,55 @@ module Chat
         Log.medium("Context projection #{kind}: #{JSON.generate(data)}")
       end
 
-      # Called after Chat.prepare_prompt and backend serialization, before dispatch.
-      # save_file identifies a conversation, independently of changing tool schemas.
-      def request(scope, save_file, prompt, formatted_prompt, tools, plan)
+      # Strategy-local diagnostics. The projected prefix is not a provider
+      # payload. In particular we neither resolve tools nor hash executable
+      # bindings here. Actual usage comes from the preceding inference meta.
+      def observe(save_file, view, plan, observation = nil)
         return unless enabled?
-        stream = save_file.to_s.empty? ? nil : digest([scope, save_file.to_s])
+        stream = save_file.to_s.empty? ? nil : digest(save_file.to_s)
         store = streams
         old = stream && store.delete(stream)
-        internal = snapshot(prompt)
-        serialized = snapshot(formatted_prompt)
-        # Preserve definition ordering and names, not merely a set of schemas.
-        tools_hash = digest(tools)
-        events = plan ? plan[:events] : []
+        projected = snapshot(view)
+        events = plan[:events] || []
         prior_events = old && old[:events]
         common_events = 0
         if prior_events
           common_events += 1 while common_events < [events.size, prior_events.size].min && events[common_events] == prior_events[common_events]
         end
         id = {stream: stream && stream[0, 12], sequence: old ? old[:sequence] + 1 : 1, pid: Process.pid}
-        data = id.merge(internal: compare(old && old[:internal], internal),
-                        serialized: compare(old && old[:serialized], serialized),
-                        tools_digest: tools_hash[0, 12], tools_changed: old ? old[:tools] != tools_hash : nil,
-                        event_count: events.size, common_events: prior_events ? common_events : nil,
-                        historical_events_changed: prior_events ? common_events < prior_events.size : nil,
-                        new_events_count: events.size - common_events,
-                        new_events: events.drop(common_events).last(4),
-                        comparison_available: !stream.nil?, previous_prompt_tokens: old && old[:actual],
-                        previous_cached_tokens: old && old[:cached])
-        emit('prefix', data)
-        state = {sequence: id[:sequence], internal: internal, serialized: serialized, tools: tools_hash,
-                 events: events, actual: nil, cached: nil}
+        emit('prefix', id.merge(stage: 'projected_history', internal: compare(old && old[:projected], projected),
+                                serialized: nil, tools_digest: nil, tools_changed: nil,
+                                event_count: events.size, common_events: prior_events ? common_events : nil,
+                                historical_events_changed: prior_events ? common_events < prior_events.size : nil,
+                                new_events_count: events.size - common_events,
+                                new_events: events.drop(common_events).last(4),
+                                comparison_available: !stream.nil?))
+        if observation && (!old || old[:last_inference_id] != observation[:inference_id])
+          usage(id, observation)
+        end
         if stream
-          store[stream] = state
+          store[stream] = {sequence: id[:sequence], projected: projected, events: events,
+                           last_inference_id: observation && observation[:inference_id]}
           store.shift while store.size > LIMIT
         end
-        {id: id, state: state, estimate: plan && plan[:input_est], context: plan && plan[:context], reserve: plan && plan[:reserve], input_ceiling: plan && plan[:input_ceiling], previous_actual: old && old[:actual], previous_cached: old && old[:cached]}
       rescue StandardError => e
-        emit('diagnostics_error', {stage: 'request', error_class: e.class.name})
-        nil
+        emit('diagnostics_error', {stage: 'projection', error_class: e.class.name})
       end
 
-      def usage(trace, meta, response, calibration_eligible: nil)
-        return unless trace
-        usage = response['usage'] || response[:usage] || {}
-        details = ContextProjection.field(usage, :prompt_tokens_details) || ContextProjection.field(usage, :input_tokens_details) || {}
-        actual = ContextProjection.field(meta, :pt) || ContextProjection.field(usage, :prompt_tokens) || ContextProjection.field(usage, :input_tokens)
-        read = ContextProjection.field(usage, :cache_read_input_tokens)
-        creation = ContextProjection.field(usage, :cache_creation_input_tokens)
-        cached = read || ContextProjection.field(details, :cached_tokens) || ContextProjection.field(meta, :cct)
-        # Match the existing Feedback accounting convention for split Anthropic usage.
-        actual = actual.to_i + read.to_i + creation.to_i if actual
-        actual = nil if actual && actual <= 0
-        cached = cached.to_i unless cached.nil?
-        trace[:state][:actual] = actual
-        trace[:state][:cached] = cached
-        est = trace[:estimate]
-        completion = ContextProjection.field(meta, :ct) || ContextProjection.field(usage, :completion_tokens) || ContextProjection.field(usage, :output_tokens)
-        window, reserve, ceiling = trace.values_at(:context, :reserve, :input_ceiling)
-        emit('usage', trace[:id].merge(prompt_tokens: actual, cached_tokens: cached,
-          completion_tokens: completion, configured_context: window, output_reserve: reserve,
-          actual_plus_reserve: actual && reserve ? actual + reserve : nil,
-          actual_plus_completion: actual && completion ? actual + completion.to_i : nil,
-          reserve_breach: actual && window && reserve ? actual + reserve > window : nil,
-          context_breach: actual && window && completion ? actual + completion.to_i > window : nil,
-          estimated_safety_ceiling_breach: actual && ceiling ? actual > ceiling : nil,
-          uncached_tokens: actual && cached ? actual - cached : nil,
-          cache_creation_tokens: creation, input_est: est, estimate_error: actual && est ? est - actual : nil,
-          calibration_eligible: calibration_eligible, previous_prompt_tokens: trace[:previous_actual],
-          previous_cached_tokens: trace[:previous_cached],
-          cached_delta: cached && trace[:previous_cached] ? cached - trace[:previous_cached] : nil))
-      rescue StandardError => e
-        emit('diagnostics_error', {stage: 'usage', error_class: e.class.name})
+      def usage(id, observation)
+        actual, cached, completion = observation.values_at(:prompt_tokens, :cached_tokens, :completion_tokens)
+        window, reserve, ceiling, estimate = observation.values_at(:configured_context, :output_reserve, :input_ceiling, :input_est)
+        # A legacy-policy observation is real usage but its reconstructed
+        # estimate is counterfactual, so do not report an estimation error.
+        error = observation[:skipped_reason] == :legacy_policy ? nil : estimate - actual
+        emit('usage', id.merge(observation).merge(stage: 'retrospective',
+          actual_plus_reserve: actual + reserve,
+          actual_plus_completion: completion && actual + completion.to_i,
+          reserve_breach: actual + reserve > window,
+          context_breach: completion && actual + completion.to_i > window,
+          estimated_safety_ceiling_breach: actual > ceiling,
+          uncached_tokens: cached && [actual - cached.to_i, 0].max,
+          estimate_error: error))
       end
     end
   end

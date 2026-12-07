@@ -71,22 +71,28 @@ module LLM
       end
 
       # Bind before prompt strategies so removing a tool pair also removes
-      # its reasoning. Never charge the compactor for a second copy of state.
+      # its reasoning. Keep ordinary meta rows available to prompt strategies;
+      # they are local bookkeeping and are removed at the provider boundary.
+      # Native replay indices still count only non-meta messages.
       def serialization_prompt(messages, scope, options)
         result = []
+        meta_count = 0
         messages.slice_before { |m| m[:role].to_s == 'meta' }.each do |segment|
           unless segment.first[:role].to_s == 'meta'
             result.concat(segment)
             next
           end
-          meta = Chat.parse_meta(segment.shift[:content])
+          marker = segment.shift
+          meta = Chat.parse_meta(marker[:content])
+          result << marker
+          meta_count += 1
           owners = segment.take_while { |m| %w[assistant function_call function_call_output image].include?(m[:role].to_s) }
           state = round_reasoning(meta, scope, owners, options)
           if state && meta[:orphan].to_s == 'true'
-            result << {role: :reasoning_only, _round: result.size, _reasoning: state, _round_size: 1}
+            result << {role: :reasoning_only, _round: result.size - meta_count, _reasoning: state, _round_size: 1}
             result.concat(segment)
           elsif state && !owners.empty?
-            round = result.size
+            round = result.size - meta_count
             owners.each_with_index do |message, i|
               copy = message.merge(_round: round)
               if i.zero?
@@ -107,7 +113,7 @@ module LLM
       # Only serialize a native round if its complete contiguous projection
       # survives. Remaining messages still follow their ordinary formatter.
       def serialize_prompt(messages)
-        messages.chunk { |m| m.fetch(:_round, :ordinary) }.flat_map do |_, round|
+        messages.reject { |m| m[:role].to_s == 'meta' }.chunk { |m| m.fetch(:_round, :ordinary) }.flat_map do |_, round|
           first = round.first
           if first[:_reasoning] && round.size == first[:_round_size]
             serialize_round(round, first[:_reasoning])

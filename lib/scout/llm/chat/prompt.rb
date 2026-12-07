@@ -51,8 +51,7 @@ module Chat
                    defaults = ContextProjection.policy(**projection)
                    projection[:output_reserve] = [requested_output, defaults[:reserve]].max
                  end
-                 feedback = yield(prompt, projection) if block_given?
-                 ContextProjection.project(prompt, feedback: feedback, **projection)
+                 ContextProjection.project(prompt, save_file: save_file, **projection)
                when 'epoch_tool_compactation', :epoch_tool_compactation
                  tool_compaction = IndiferentHash.pull_keys options, :tool_compactation
                  tool_compaction.keys_to_sym!

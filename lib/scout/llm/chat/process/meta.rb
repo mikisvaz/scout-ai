@@ -60,6 +60,17 @@ module Chat
       result[short_key] = value.to_i if value
     end
 
+    # Providers with split input usage (e.g. Anthropic) report uncached input
+    # separately from cache reads and writes. Normalize pt to total input;
+    # never add cached tokens to a provider's already inclusive prompt_tokens.
+    if result.key?('pt') && IndiferentHash.dig(usage, 'prompt_tokens').nil? &&
+       !IndiferentHash.dig(usage, 'input_tokens').nil? &&
+       (!IndiferentHash.dig(usage, 'cache_read_input_tokens').nil? ||
+        !IndiferentHash.dig(usage, 'cache_creation_input_tokens').nil?)
+      result['pt'] += IndiferentHash.dig(usage, 'cache_read_input_tokens').to_i +
+                      IndiferentHash.dig(usage, 'cache_creation_input_tokens').to_i
+    end
+
     # Compute total if not provided but both prompt and completion are present
     if !result.include?('tt')
       pt = result['pt']

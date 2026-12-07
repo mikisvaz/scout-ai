@@ -25,7 +25,10 @@ class TestContextProjectionEpochs < Test::Unit::TestCase
     assert_equal 70_000 - 18_000, b[:operating]
     assert_equal 131_072, a.values_at(:capacity,:reserve,:overhead,:safety,:bias).sum
     assert_equal 131_072 - a[:reserve] - a[:safety], a[:input_ceiling]
-    assert_equal 95_000 - 18_000 - a[:safety], policy(epoch_rounds: 0)[:capacity]
+    adaptive = policy(epoch_rounds: 0)
+    assert_equal 95_000 - 18_000 - adaptive[:safety], adaptive[:capacity]
+    assert_equal 10_000, a[:safety]
+    assert_equal 2622, adaptive[:safety]
     assert_raise(ArgumentError) { policy(epoch_rounds: -1) }
   end
 
@@ -99,9 +102,9 @@ class TestContextProjectionEpochs < Test::Unit::TestCase
     logs = []
     old = Log.method(:medium)
     Log.define_singleton_method(:medium) { |s| logs << s.to_s }
-    trace = d.request('scope', "epoch-test-#{object_id}", [], [], {},
-      {input_est: 120_000, context: 131_072, reserve: 8192, input_ceiling: 120_258, events: []})
-    d.usage(trace, {'pt'=>130_000, 'ct'=>2000, 'cct'=>120_000}, {})
+    d.usage({}, {inference_id: 'epoch-test', prompt_tokens: 130_000, completion_tokens: 2000,
+                 cached_tokens: 120_000, input_est: 120_000, configured_context: 131_072,
+                 output_reserve: 8192, input_ceiling: 120_258})
     usage = JSON.parse(logs.last.split('Context projection usage: ', 2).last)
     assert_equal true, usage['reserve_breach']
     assert_equal true, usage['context_breach']

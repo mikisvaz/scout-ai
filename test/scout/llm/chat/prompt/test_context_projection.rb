@@ -75,7 +75,7 @@ class TestContextProjection < Test::Unit::TestCase
       assert_operator p[:trigger], :<, p[:capacity]
     end
   end
-  def test_usage_feedback_through_glm_and_saved_chat
+  def test_retrospective_usage_through_glm_and_saved_chat
     require 'scout/llm/backends/glm'
     reply = {'choices' => [{'message' => {'role' => 'assistant', 'content' => 'answer'}}],
              'usage' => {'prompt_tokens' => 1300, 'completion_tokens' => 3}}
@@ -83,10 +83,11 @@ class TestContextProjection < Test::Unit::TestCase
     options = {backend: :glm, model: 'test-model', client: client, return_messages: true,
                persist: false, prompt_strategies: 'context_projection', tool_compactation_context_tokens: 8192}
     history = LLM.ask('user: start', options.dup)
-    sample = history.find { |m| m[:content].to_s.include?('projection_sample=') }
+    sample = history.find { |m| m[:role].to_s == 'meta' }
     assert_not_nil sample
-    assert_match(%r{projection_sample=[a-f0-9]{64}/[a-f0-9]{64}/1/1[0-9]{3}}, sample[:content])
-    transcript = Chat.print(history + [{role: :user, content: 'next'}])
+    assert_equal 1300, Chat.parse_meta(sample[:content])[:pt]
+    assert_not_include sample[:content], 'projection_sample='
+    transcript = Chat.print([{role: :user, content: 'start'}] + history + [{role: :user, content: 'next'}])
     events = []
     prior = Log.method(:medium)
     begin
@@ -97,6 +98,40 @@ class TestContextProjection < Test::Unit::TestCase
     end
     assert(events.any? { |s| s.include?('Context projection:') && s.include?('samples=1') })
     assert_not_include client.calls.last[:messages].to_json, 'projection_sample'
+    assert_not_include client.calls.last[:messages].to_json, 'inference_id'
+    assert_equal %w[user assistant user], client.calls.last[:messages].map { |m| (m[:role] || m['role']).to_s }
+  end
+
+  def test_calibration_through_tool_recursion_and_resumption
+    require 'scout/llm/backends/glm'
+    call = {'id'=>'lookup-1', 'type'=>'function', 'function'=>{'name'=>'lookup', 'arguments'=>'{}'}}
+    tool_reply = {'choices'=>[{'message'=>{'role'=>'assistant', 'tool_calls'=>[call],
+                                          'reasoning_content'=>'checking'}}],
+                  'usage'=>{'prompt_tokens'=>1800, 'completion_tokens'=>30}}
+    reply = {'choices'=>[{'message'=>{'role'=>'assistant', 'content'=>'answer'}}],
+             'usage'=>{'prompt_tokens'=>2000, 'completion_tokens'=>3}}
+    client = FakeOpenAIChatClient.new(tool_reply, reply, reply)
+    options = {backend: :glm, model: 'test-model', client: client, return_messages: true,
+               persist: false, prompt_strategies: 'context_projection', tool_compactation_context_tokens: 32_768}
+    tools = lambda { { 'lookup' => [proc { 'tool answer' }, {name: 'lookup', parameters: {type: 'object'}}] } }
+    logs = []
+    old_env = ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS']
+    ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = '1'
+    prior = Log.method(:medium)
+    Log.define_singleton_method(:medium) { |s| logs << s.to_s }
+    first = LLM.ask('user: start', options.merge(tools: tools.call))
+    transcript = Chat.print([{role: :user, content: 'start'}] + first + [{role: :user, content: 'continue'}])
+    LLM.ask(transcript, options.merge(tools: tools.call))
+    plans = logs.filter_map do |line|
+      JSON.parse(line.split('Context projection plan: ', 2).last) if line.include?('Context projection plan: ')
+    end
+    assert_equal [0, 1, 2], plans.map { |plan| plan['calibration']['observations'] }
+    assert_equal [0, 1, 2], plans.map { |plan| plan['samples'] }
+    assert_not_include client.calls.last[:messages].to_json, 'projection_sample'
+    assert_not_include client.calls.last[:messages].to_json, 'inference_id'
+  ensure
+    ENV['SCOUT_CONTEXT_PROJECTION_DIAGNOSTICS'] = old_env
+    Log.define_singleton_method(:medium, prior) if prior
   end
 
   def test_meta_groups_interleaved_parallel_calls_without_native_reasoning
