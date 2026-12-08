@@ -171,7 +171,7 @@ module LLM
       end.compact
 
       if tool_calls.any?
-        output.concat LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block)
+        output.concat LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], annotations: options[:tool_annotations], &block)
       elsif output.empty?
         output << IndiferentHash.setup(role: :assistant, content: '') if message.include?(:content)
       end
@@ -179,31 +179,14 @@ module LLM
       output
     end
 
-    def tools(messages, options)
-      tools = options.delete :tools
-
-      case tools
-      when Array
-        tools = tools.inject({}) do |acc, definition|
-          IndiferentHash.setup definition
-          name = definition.dig('name') || definition.dig('function', 'name')
-          acc.merge(name => definition)
-        end
-      when nil
-        tools = {}
-      end
-
-      chat_messages = messages.reject do |message|
-        message[:role].to_s == 'tool' && (message.include?(:tool_call_id) || message.include?(:name))
-      end
-
-      tools.merge!(LLM.tools(chat_messages))
-      tools.merge!(LLM.associations(chat_messages))
-
-      Log.high "Tools: #{Log.fingerprint tools.keys}" if tools
-
-      tools
-    end
+    # ScoutCoder: the backend's shared tools() override used to reject
+    # provider-style tool-result messages ({role: 'tool', tool_call_id: ...})
+    # before extraction, because those only exist AFTER serialization and
+    # their symbol-keyed tool_call_id is invisible to LLM.tools'
+    # string-keyed marker test. Extraction now runs on the pre-serialization
+    # projection, where tool results are still function_call_output pairs,
+    # so the shared ClassMethods#tools handles it directly (and consumes the
+    # declaration messages instead of leaking them into the model prompt).
 
     def reasoning(response, current_meta = nil)
       response = IndiferentHash.setup(response)

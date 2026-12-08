@@ -230,7 +230,7 @@ combines results.
 |---|---|---|
 | Follow a dependency's whole chat | `chat.follow step(:dep).load` | Append the dependency's projected chat result |
 | Follow only its last message | `chat.follow step(:dep).load.last` | Just the final answer, not the tool traffic |
-| Drop tools for a focused step | `chat.message :clear_tools, true` | Remove tool definitions from the step's context |
+| Clear prior tool traces for a focused step | `chat.message :clear_tools, true` | Omit earlier tool-call/output messages from model context; retain the stored history |
 | Configurable worker agent | `options[:worker_agent] || 'Worker'` | Pick the agent at run time |
 | Conditional dependency | `dep :search do |jobname,options| ... end` | Skip a stage on demand |
 | Iterative refinement | `raise` + `retry` on your own exception class | Loop control inside a `chat_task` block (plain Ruby; `ScoutException` is special-cased by `chat_task`, so use a distinct class for retry) |

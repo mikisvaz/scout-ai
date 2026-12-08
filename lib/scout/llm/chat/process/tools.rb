@@ -309,6 +309,105 @@ The following skill directories are made readable in the sandbox:
     tool_definitions
   end
 
+  # Property names a projected tool definition added relative to the
+  # canonical one, per tool name: the behavioural annotations prompt
+  # strategies put on the model-facing schema (declare_intent and kin).
+  # Dispatch strips these from the model's arguments before execution
+  # (LLM.process_calls, `annotations:`); the recorded tool call keeps the
+  # model's original arguments for provenance and retention. Tools present
+  # only in the projection are a strategy's own invention: their properties
+  # are execution parameters, not annotations, so no delta is recorded.
+  def self.tool_annotations(canonical, effective)
+    canonical = IndiferentHash.setup(canonical || {})
+    effective = IndiferentHash.setup(effective || {})
+    annotations = IndiferentHash.setup({})
+    effective.each do |name, entry|
+      next unless canonical.key?(name)
+      added = tool_property_keys(entry) - tool_property_keys(canonical[name])
+      annotations[name] = added if added.any?
+    end
+    annotations
+  end
+
+  # Key-tolerant read of a schema level (definitions mix symbol keys from
+  # the Ruby constructors with string keys from provider JSON). Deliberately
+  # non-mutating: this runs on the canonical, shared definitions too.
+  def self.schema_lookup(hash, key)
+    return nil unless Hash === hash
+    value = hash[key]
+    value = hash[key.to_s] if value.nil? && hash.key?(key.to_s)
+    value
+  end
+
+  def self.tool_property_keys(entry)
+    definition = Array === entry ? entry[1] : entry
+    return [] unless Hash === definition
+
+    function = schema_lookup(definition, :function)
+    function = definition unless Hash === function
+
+    parameters = schema_lookup(function, :parameters)
+    properties = Hash === parameters ? schema_lookup(parameters, :properties) : nil
+    (Hash === properties ? properties.keys : []).map(&:to_s)
+  end
+
+  # Request-local ownership of the assembled tool definitions.
+  #
+  # The extracted hash mixes freshly built definitions with shared,
+  # long-lived ones (the MCP server cache, the agent's tool registry).
+  # Prompt strategies project the model-facing schema and are allowed to
+  # mutate it, so they receive deep copies: the canonical definitions keep
+  # their execution contract, and the copies are discarded with the request.
+  def self.local_tool_definitions(tools)
+    return tools if tools.nil?
+    tools.collect do |name, entry|
+      definition = Array === entry ? entry[1] : entry
+      if Hash === definition
+        copied = local_copy definition
+        [name, Array === entry ? [entry[0], copied] : copied]
+      else
+        [name, entry]
+      end
+    end.to_h
+  end
+
+  # Full structural copy of a definition: hashes, arrays and strings are
+  # copied (strings because strategies may shorten descriptions with
+  # String#replace/#gsub! and the canonical must stay pristine); numbers,
+  # symbols and booleans are immutable and shared. An IndiferentHash source
+  # keeps its indifferent access on the copy, so consumers that rely on it
+  # see the same behaviour as the canonical definition.
+  def self.local_copy(value)
+    case value
+    when Hash
+      copied = value.each_with_object({}) { |(key, item), acc| acc[key] = local_copy(item) }
+      IndiferentHash.setup(copied) if value.is_a?(IndiferentHash)
+      copied
+    when Array
+      value.map { |item| local_copy(item) }
+    when String
+      value.dup
+    else
+      value
+    end
+  end
+
+  # The execution registry for a request: the canonical definitions, with
+  # strategy-invented tools (present only in the projection) added. For
+  # tools offered from the canonical registry, execution keeps the canonical
+  # schema: strategies project the model-facing representation, not the
+  # execution contract (parameter defaults, required lists and friends stay
+  # authoritative in the registry). Strategy-invented tools have no canonical
+  # form, so their projected definition is their execution definition.
+  def self.execution_tool_definitions(canonical, effective)
+    canonical = canonical || {}
+    effective = effective || {}
+    merged = {}
+    canonical.each { |name, entry| merged[name] = entry }
+    effective.each { |name, entry| merged[name] = entry unless merged.key?(name) }
+    merged
+  end
+
   def tooling
     self.select{|msg| [:introduce, :tool, :mcp, :kb, :path_kind].include?(msg[:role].to_sym) }
   end

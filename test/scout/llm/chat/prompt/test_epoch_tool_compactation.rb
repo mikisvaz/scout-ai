@@ -494,8 +494,10 @@ class TestEpochToolCompactation < Test::Unit::TestCase
 
   # --- 11. dispatch and default ---------------------------------------------------
 
-  def test_default_context_strategy_pins_the_new_strategy
-    assert_equal %w(epoch_tool_compactation inbox),
+  def test_default_context_strategy_pins_the_default_interventions
+    # declare_intent runs first so the projection sees the decorated tool
+    # schemas if/when it starts using them (it currently does not).
+    assert_equal %w(declare_intent context_projection inbox),
                  Chat::DEFAULT_CONTEXT_STRATEGY
   end
 

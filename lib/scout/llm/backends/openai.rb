@@ -93,7 +93,7 @@ module LLM
 
       if tool_calls && tool_calls.any?
         tool_calls = tool_calls.collect { |tool_call| parse_tool_call(tool_call) }
-        output = LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], &block)
+        output = LLM.process_calls(tools, tool_calls, save_file: options[:save_file], request_context: options[:request_context], annotations: options[:tool_annotations], &block)
         if capture_reasoning(response) && !message['content'].to_s.empty?
           output.unshift(IndiferentHash.setup(role: 'assistant', content: message['content']))
         end

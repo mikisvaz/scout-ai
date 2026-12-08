@@ -285,8 +285,8 @@ contact — `clear_tools` also acts on continuation:
 
 | Mode | What is inherited | Use case |
 |---|---|---|
-| `none` | Nothing. Specialist starts with its own `start_chat` only. | Fully isolated sub-agent. |
-| `tools` *(default)* | Tooling roles (`introduce`, `tool`, `mcp`, `kb`) from the caller's **whole current chat**. | Shared capabilities, private history. |
+| `none` | No caller chat messages. Specialist starts with its own `start_chat`. | Separate investigation history. |
+| `tools` *(default)* | Tooling roles (`introduce`, `tool`, `mcp`, `kb`, `path_kind`) from the caller's **whole current chat**. | Shared declarative tooling, private history. |
 | `conversation` | The caller's entire current chat minus its own `start_chat` prefix. | Full context sharing for tight collaboration. |
 | `clear_tools` | Seeds exactly like `conversation` at creation; on **continuation** appends `message :clear_tools, true` before the new prompt, dropping the conversation's earlier `function_call`/`function_call_output` from the model context only. | Long delegated conversations whose tool rounds bloat the prompt. |
 
@@ -372,7 +372,7 @@ any specialist:
 |---|---|---|---|
 | `agent` | string | Yes | Name of the specialist agent. |
 | `prompt` | string | Yes | Plain-text prompt. |
-| `conversation` | string | No | Named conversation ID (omit for one-shot). |
+| `conversation` | string | No | Conversation ID within the caller's society; nil maps to the persistent `default` slot for that specialist. New names create independent histories. |
 | `inherit` | enum `[none, tools, conversation, clear_tools]` | No (default `tools`) | Context policy. `none`/`tools`/`conversation` apply at creation only. `tools` reads the whole current chat's tooling, not the delegating task's. `clear_tools` also acts on continuation: it drops earlier tool-call traces from the model context only (stored chats keep everything). |
 
 **Security boundary:** The tool block calls `ask_agent`, which uses
@@ -539,7 +539,7 @@ The old `chat` parameter is silently accepted for backward compatibility via
 | Legacy `chat` value | Maps to `conversation` | Maps to `inherit` |
 |---|---|---|
 | `'current'` | `'current'` | `'conversation'` |
-| `''`, `'none'`, `'false'` | `nil` (one-shot) | `'none'` |
+| `''`, `'none'`, `'false'` | `nil` (persistent `default` slot) | `'none'` |
 | Any other name | That name | `'tools'` |
 
 New code should use `conversation` and `inherit` as separate parameters.

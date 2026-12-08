@@ -52,7 +52,8 @@ transformation happens entirely inside the backend's `ask` method:
 
 ```ruby
 # lib/scout/llm/backends/default.rb
-prompt = Chat.prepare_prompt(messages, prompt_strategies, save_file: save_file)
+prompt = Chat.prepare_prompt(projection, prompt_strategies, options,
+                             tools: effective_tools, save_file: save_file)
 ```
 
 The variable `prompt` is a local derived from `messages`. The original messages
@@ -74,15 +75,16 @@ stored chat transcript.
 ## `prepare_prompt` entry point
 
 ```ruby
-def self.prepare_prompt(prompt, prompt_strategies = nil, save_file: nil)
+def self.prepare_prompt(prompt, prompt_strategies = nil, options = {},
+                        tools: nil, save_file: nil)
 ```
 
 The method supports four input forms for `prompt_strategies`:
 
 | Input type | Behavior |
 |---|---|
-| `Proc` | Called directly with the prompt array — full custom hook. |
-| `nil` | Falls back to `Scout::Config` (`prompt_strategies`, env `PROMPT_STRATEGY`), then `DEFAULT_CONTEXT_STRATEGY` = `['epoch_tool_compactation','inbox']`. |
+| `Proc` | Called directly as a strategy hook (prompt, tools) — see below. |
+| `nil` | Falls back to `Scout::Config` (`prompt_strategies`, env `PROMPT_STRATEGY`), then `DEFAULT_CONTEXT_STRATEGY` = `['declare_intent','context_projection','inbox']`. |
 | `String` | Split by comma into strategy names (e.g., `"inbox,epoch_tool_compactation"`). |
 | `Array<String>` | Apply each named strategy in sequence. |
 
@@ -94,6 +96,97 @@ The string `"none"` is a recognized no-op that returns the prompt unchanged.
 `save_file` is an optional chat-level context (the file the chat is saved to).
 It is forwarded to the strategies that declare the keyword — the single-argument
 `shorten_*` strategies are unaffected — and is currently consumed by `inbox`.
+
+### Strategies see the assembled tools
+
+The backend extracts the tool definitions from the chat (`tool:`, `kb:`,
+`mcp:`, `introduce:`, `association:` declarations) **before** running the
+prompt strategies, so a strategy operates on the complete request: the
+message history and the capabilities the model is offered.
+
+```ruby
+# lib/scout/llm/backends/default.rb
+tools           = tools(projection, options)          # extraction consumes the declarations
+effective_tools = Chat.local_tool_definitions(tools)  # request-local deep copies
+prompt          = Chat.prepare_prompt(projection, prompt_strategies, options,
+                                      tools: effective_tools, save_file: save_file)
+annotations     = Chat.tool_annotations(tools, effective_tools)
+```
+
+- `tools:` carries the request-local definition hash to the strategies.
+  Strategies may read it or project it, mutating the definitions in place;
+  `Chat.local_tool_definitions` gives them copies, so shared sources (the MCP
+  server cache, the agent's tool registry) keep their canonical schema.
+- After the strategies run, `Chat.tool_annotations` computes, per tool name,
+  the properties a strategy added relative to the canonical definition. The
+  backend threads them through `response_options[:tool_annotations]` and
+  `LLM.process_calls` strips them from the model's arguments before dispatch,
+  so execution handlers (workflow jobs, MCP servers, knowledge bases) never
+  receive behavioural annotations. The recorded tool call keeps the model's
+  original arguments for provenance and context retention.
+- Registered strategies and `Proc` hooks opt into the tools by declaring an
+  explicit `tools:` keyword parameter; every other parameter shape keeps
+  receiving only the prompt (see the strategy contract below).
+- Because extraction happens first, a strategy can no longer accidentally
+  drop a tool declaration: the declarations are not in the prompt it sees.
+
+### The `declare_intent` strategy
+
+The default list begins with `declare_intent`, which projects a short
+`intent` parameter onto **every** tool definition of the request (workflow
+tasks, MCP tools, knowledge-base tools and agent tools alike), asking the
+model to state in one sentence what it is trying to achieve with each call.
+The intervention lives entirely in the tool schema: the strategy returns the
+prompt unchanged, the canonical definitions are untouched, and dispatch
+strips the parameter before execution. It runs first so that any strategy
+that needs the decorated schemas sees them; note that `context_projection`
+does not currently use the tool definitions at all (its tool-registry cost
+is a separate calibrated estimate) - the ordering simply keeps the projected
+schema available for future strategies.
+
+To opt out, set `prompt_strategies` to a list without `declare_intent`
+(a user-supplied list replaces the default):
+
+```ruby
+options[:prompt_strategies] = 'context_projection,inbox'
+```
+
+### The strategy contract
+
+- **Opting in to tools.** A strategy receives the request-local tool
+  definitions only if it declares an explicit `tools:` keyword parameter
+  (`Chat.strategy_accepts_tools` inspects `#parameters`). Every other
+  parameter shape - one argument, an optional positional, other keywords,
+  `**options` - is called with the prompt only, exactly as before tools
+  were available. This keeps the historical strategies (including the
+  `PROMPT_STRATEGY` env-debugged ones) working unchanged.
+- **Request-local schemas.** Strategies receive deep copies
+  (`Chat.local_tool_definitions`): hashes, arrays and strings. Mutating a
+  projection - including `String#replace` on a description - never touches
+  the canonical registry (MCP server cache, agent tool registry).
+- **Annotation inference.** The behavioural-annotation mechanism is
+  intentionally implicit: any property a strategy adds to an **existing**
+  tool's schema is recorded as a non-executable annotation
+  (`Chat.tool_annotations`) and stripped from the model's arguments before
+  dispatch. A tool that a strategy **invents** (absent from the canonical
+  registry) is not annotated: its parameters are execution parameters, and
+  its projected definition doubles as its execution definition.
+- **Execution keeps the canonical schema.** The request's execution
+  registry is the canonical definitions plus strategy-invented tools
+  (`Chat.execution_tool_definitions`). For tools offered from the
+  canonical registry, execution interprets the canonical schema (for
+  example, `parameters[:defaults]` merging), so a strategy can reshape the
+  model-facing representation - descriptions, required lists, types -
+  without altering execution semantics.
+- **Caching.** The ask persist digest includes the effective strategy list
+  (`Chat.prompt_strategy_list`), so a request prepared under one
+  behavioural configuration is never served from a cache entry generated
+  under another - including when only the Scout::Config/env configuration
+  changed.
+- **Mock backend.** The test mock runs the configured strategies against an
+  empty chat: tool-facing strategies (like `declare_intent`) behave
+  identically to a real backend, but a strategy that inspects the
+  conversation would see nothing under the mock.
 
 ---
 

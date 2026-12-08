@@ -45,7 +45,7 @@ module LLM
       parameters[:messages] = messages
       payload = parameters.to_json
 
-      Log.medium "OpenWebUI payload: " \
+      Log.low "OpenWebUI payload: " \
         "bytes=#{payload.bytesize} " \
         "messages=#{messages.size} " \
         "message_bytes=#{messages.to_json.bytesize} " \

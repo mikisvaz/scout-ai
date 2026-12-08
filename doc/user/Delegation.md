@@ -21,8 +21,9 @@ Scout-AI provides two delegation mechanisms:
 | **`socialize` (the `ask` tool)** | Exposes a single generic `ask` tool. The model chooses which agent to call and what to ask. | When the model should decide when and whom to delegate to |
 | **`delegate` (named hand-off tools)** | Pre-registers a `hand_off_to_<name>` tool for a specific agent. | When you want explicit, named delegation to specific agents |
 
-Both mechanisms share a common concept: **inheritance modes** that control how
-much context flows from caller to specialist.
+Both mechanisms use a specialist conversation pipeline. The generic `ask` tool
+exposes conversation identity and inheritance as separate choices; named
+hand-offs use a fixed slot and their own restart option.
 
 ---
 
@@ -33,13 +34,17 @@ receives:
 
 | Mode | What the specialist gets | Use case |
 |------|------------------------|----------|
-| **`none`** | Only its own system prompt | Fully isolated sub-agent |
-| **`tools`** *(default)* | Its own prompt + the tooling of the caller's whole current chat — including tooling added mid-conversation — but not its history | Same capabilities, private history |
-| **`conversation`** | Its own prompt + the caller's entire current conversation | Deep collaboration with shared context |
+| **`none`** | Its own `start_chat`, without inherited caller chat messages | Self-contained assignment or independent review |
+| **`tools`** *(default)* | Its own `start_chat` + declarative tooling (`introduce`, `tool`, `mcp`, `kb`, `path_kind`) from the caller's whole current chat, including additions mid-conversation | Share project tool declarations without sharing investigation history |
+| **`conversation`** | Its own `start_chat` + the caller's current chat beyond the caller's own `start_chat` | Collaboration needing the caller's investigation context |
 | **`clear_tools`** | Like `conversation` when the conversation is created; when **continuing** an existing conversation, it additionally drops the earlier tool-call traces (`function_call`/`function_call_output`) from the context sent to the model | Long delegated conversations whose accumulated tool output is bloating context |
 
-The specialist always gets **its own** system prompt first. Inherited context
-is appended after.
+The specialist always gets **its own** `start_chat` first. Inherited context
+is appended after. `conversation` does not additionally copy the caller's
+baseline tooling; `tools` and `conversation` are different projections, not
+successive levels of tool access. Inheritance copies chat messages, not live
+Ruby tool objects or provider sessions. It is not a filesystem permission
+mechanism or a security isolation boundary.
 
 > **Important:** The inheritance mode decides what the specialist receives
 > only when a conversation is first created; subsequent turns in the same
@@ -86,13 +91,13 @@ The model sees a tool with these parameters:
 |-----------|----------|-------------|
 | `agent` | Yes | Name of the specialist agent |
 | `prompt` | Yes | Plain-text prompt for the specialist |
-| `conversation` | No | Named conversation. Omit for one-shot; reuse to continue |
+| `conversation` | No | Name scoped to this caller and specialist. Omit for the persistent `default` slot; use a new name for independent work or reuse a name to continue |
 | `inherit` | No (default `tools`) | Context policy: `none`, `tools`, `conversation`, or `clear_tools` (like `conversation` at creation; on continuation drops earlier tool-call traces from the model context only) |
 
 ### Conversation persistence
 
-If the model provides a `conversation` name, the specialist keeps that
-conversation across multiple calls:
+Within one caller's society, the pair (`agent`, `conversation`) identifies
+a specialist conversation. Reusing the pair continues its accumulated history:
 
 ```
 Call 1: ask(agent="Worker", prompt="Do X", conversation="task_1")
@@ -103,8 +108,39 @@ Call 2: ask(agent="Worker", prompt="Now do Y", conversation="task_1")
 Without a `conversation` name, the call is routed to the specialist's
 `default` conversation slot: successive anonymous calls to the same agent
 therefore land in one shared, accumulating conversation, not in fresh
-per-call chats. Use distinct `conversation` names whenever you want
-isolation between calls.
+per-call chats. Use distinct `conversation` names whenever you want separate
+histories. The generic `ask` tool has no reset parameter; use a fresh name
+rather than changing `inherit` to reset or reseed a slot.
+
+### Choosing a delegation pattern
+
+| Situation | Conversation and inheritance |
+|---|---|
+| New independent assignment | New meaningful name, `none`; include the task and accessible inputs |
+| New specialist needing project declarations | New name, `tools` |
+| New collaborator needing previous findings or discussion | New name, `conversation`; check its actual tools |
+| Refining the same work | Reuse its name; ordinary continuation retains earlier history |
+| New phase of completed work | Reuse its name with `clear_tools` if durable results and the handoff suffice |
+| Independent verification | New name, `none`; supply the criterion and source evidence without unnecessary producer conclusions |
+
+For example, after a specialist has saved and verified its initial results:
+
+```json
+{"agent":"Analyst","conversation":"vehicle-comparison","inherit":"clear_tools","prompt":"Extend the accepted comparison to T24 using the existing script. Return the new results and their evidence paths."}
+```
+
+Use clearing when old tool traffic is no longer necessary for the next turn.
+Keep it for debugging, examining earlier results or recovering state not yet
+recorded elsewhere. Clearing does not summarize work, grant new tools, or
+reset the conversation; do not assume every kind of reasoning or provider
+state is cleared. A new slot with `clear_tools` instead inherits caller
+conversation context, so it is not an independent assignment.
+
+Any agent with `ask` can delegate, not just an orchestrator. Send coherent
+work to the role that can perform it, including relevant facts, constraints,
+acceptance criteria and usable artifact references. The specialist owns its
+method; do not require the caller to investigate that method first. A text
+reply or receipt is not a guarantee of artifact access or successful execution.
 
 Each delegated call leaves provenance evidence in the parent chat: a receipt
 of the specialist's run (including its token usage) is attached to the tool
@@ -314,10 +350,10 @@ The model can now delegate sub-tasks to any specialist by name.
 
 - **Forgetting to call `socialize` or `delegate`**: Without one of these, the
   model has no tool to delegate with.
-- **Expecting specialists to share the orchestrator's tools by default**: Only
-  if `inherit` is `tools` or `conversation`. With `none`, specialists are
-  isolated. (`clear_tools` seeds like `conversation`, so it shares context the
-  same way at creation.)
+- **Treating inheritance as live synchronization**: `tools` copies declarative
+  tooling at creation; `conversation` copies the caller's delta, not its
+  baseline. The specialist may have different runtime capabilities. Changing
+  `inherit` on an existing slot does not import newly declared tooling.
 - **Expecting `clear_tools` to trim the stored conversation**: it never does.
   Clearing is context-only — the saved chat, logs, and provenance keep every
   tool call.
@@ -327,8 +363,9 @@ The model can now delegate sub-tasks to any specialist by name.
   round keep their results. Give each delegation its own conversation name, or
   spread the turns over several rounds (see
   [One delegation per conversation per batch](#one-delegation-per-conversation-per-batch)).
-- **Using `conversation: 'current'`**: This is a legacy value. Use explicit
-  conversation names or omit the parameter.
+- **Using `conversation: 'current'` to refer to the caller's live chat**: It is
+  just a literal conversation name. The old `chat: 'current'` parameter is a
+  compatibility mapping, not a live link. Use explicit names and `inherit`.
 
 ---
 

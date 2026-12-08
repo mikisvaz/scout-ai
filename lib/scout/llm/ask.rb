@@ -71,7 +71,12 @@ module LLM
     end
 
     persist = false if persist.to_s.downcase == 'false'
-    res = Persist.persist(endpoint, :json, prefix: "LLM ask", other: options.merge(messages: messages), persist: persist, dir: Scout.var.cache.ask) do
+    # The effective prompt-strategy list (explicit option, config/env
+    # fallback or default) is part of the digest: a request prepared under
+    # one behavioural configuration must never be served from a cache entry
+    # generated under another, including when only the config changed.
+    other = options.merge(messages: messages, prompt_strategies: Chat.prompt_strategy_list(options))
+    res = Persist.persist(endpoint, :json, prefix: "LLM ask", other: other, persist: persist, dir: Scout.var.cache.ask) do
       backend = IndiferentHash.process_options options, :backend
       backend ||= Scout::Config.get :backend, :ask, :llm, env: 'ASK_BACKEND,LLM_BACKEND', default: :responses
 

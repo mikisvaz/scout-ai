@@ -50,9 +50,18 @@ module LLM
     end.compact
   end
 
-  def self.process_calls(tools, calls, save_file: nil, request_context: nil, &block)
+  # `annotations` maps a tool name to the parameter names a prompt strategy
+  # projected onto its model-facing schema (Chat.tool_annotations of the
+  # canonical and projected definitions). Those are behavioural
+  # annotations, not execution parameters: they are stripped from the
+  # model's arguments before dispatch, so execution handlers (workflow
+  # jobs, MCP servers, knowledge bases) never receive them. The recorded
+  # tool call keeps the model's original arguments for provenance and
+  # context retention.
+  def self.process_calls(tools, calls, save_file: nil, request_context: nil, annotations: nil, &block)
     max_content_length = LLM.max_content_length
     IndiferentHash.setup tools
+    annotations = IndiferentHash.setup annotations if annotations
 
     start_timestamp = Chat.timestamp
     tool_call_content = calls.collect do |tool_call|
@@ -62,6 +71,15 @@ module LLM
       raise "No tool_call_id in #{ tool_call}" if tool_call_id.nil?
 
       function_arguments = IndiferentHash.setup function_arguments
+
+      if annotations
+        removed = annotations[function_name]
+        if removed && removed.any?
+          # except returns a plain Hash: re-extend so handlers keep seeing
+          # the indifferent arguments the pipeline always dispatched.
+          function_arguments = IndiferentHash.setup(function_arguments.except(*removed.map(&:to_sym)))
+        end
+      end
 
       obj, definition = tools[function_name]
 

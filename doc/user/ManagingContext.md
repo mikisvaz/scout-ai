@@ -26,15 +26,29 @@ window and fail.
 
 ## How Scout-AI manages context automatically
 
-Scout-AI applies **prompt strategies** — transformations to the conversation
-just before sending it to the model. These are **ephemeral**: they modify only
-what the model sees, never the saved chat file.
+Scout-AI applies **prompt strategies** — transformations to the request
+(conversation and tool definitions) just before sending it to the model.
+These are **ephemeral**: they modify only what the model sees, never the
+saved chat file.
 
-The default strategy list is `['epoch_tool_compactation', 'inbox']`: a
-tool-call compaction strategy with stable epoch boundaries (so provider
-prompt caches stay useful), plus the one-off inbox described below. When tool
-calls accumulate, oversized older ones are removed entirely and replaced by
-short metadata records, while the recent ones stay whole:
+The default strategy list is `['declare_intent', 'context_projection',
+'inbox']`:
+
+- **`declare_intent`** asks the model to state, in one short sentence, what it
+  is trying to achieve with every tool call. It is a behavioural annotation
+  projected onto the tool definitions, not part of the tools themselves: the
+  parameter is stripped before anything executes, and the stored chat keeps
+  the agent's stated intent for later inspection. To stop asking for intent,
+  set `prompt_strategies` to a list without it (a user-supplied list replaces
+  the default): `options[:prompt_strategies] = 'context_projection,inbox'`.
+- **`context_projection`** keeps the working set of the conversation within
+  the context window (see [ContextProjectionRetention.md](ContextProjectionRetention.md)).
+- **`inbox`** is the one-off notice delivery described below.
+
+The legacy compaction strategy `epoch_tool_compactation` (stable epoch
+boundaries so provider prompt caches stay useful) remains available under its
+name; when selected, oversized older tool calls are removed entirely and
+replaced by short metadata records, while the recent ones stay whole:
 
 | Threshold | Default | What happens |
 |-----------|---------|-------------|
@@ -180,9 +194,10 @@ the messages from the saved chat file.
 Two related directives are honoured inside the `clear:` scan, which walks the
 chat backwards and stops at the last `clear:`:
 
-- `clear_tools:` — drops `function_call` / `function_call_output` pairs from
-  that point forward as well (`clear_tools: false` keeps them; dropping tool
-  calls is the default behaviour of the scan).
+- `clear_tools:` (or `clear_tools: true`) — omits earlier `function_call` /
+  `function_call_output` messages from the model view. Later calls remain.
+  The reverse scan starts with clearing disabled; `clear_tools: false` turns
+  it off for older messages until another marker or the `clear:` boundary.
 - `clear_role: <role>` (alias `clean_role:`) — after the cut, removes every
   message of the named role from what survives.
 

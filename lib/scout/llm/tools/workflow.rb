@@ -34,7 +34,6 @@ module LLM
     end
 
 
-    intent = Scout::Config.get(:intent, :tool_call, :tool, :workflow, workflow.to_s, task_name.to_s, default: true)
     inputs = task_info[:inputs]
     properties = inputs.inject({}) do |acc,input|
       next acc if names and not names.include?(input)
@@ -105,14 +104,6 @@ module LLM
     required_inputs = task_info[:inputs].select do |input|
       next false if names and not names.include?(input.to_sym)
       task_info[:input_options].include?(input) && task_info[:input_options][input][:required]
-    end
-
-    if intent.to_s == 'true' && ! properties.include?(:intent)
-      properties[:intent] = {
-        type: 'string',
-        description: 'Short sentence describing why you are running this command',
-      }
-      required_inputs << :intent
     end
 
     LLM.tool_definition(task_name, task_info[:description] || '', properties,

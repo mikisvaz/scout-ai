@@ -85,6 +85,8 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
   named_conversations
 
   pass_tests
+
+  intent
   test=test{
    task
    clean
@@ -120,6 +122,10 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
      }
      prompt.rb
      prompt=prompt{
+      context_projection.rb
+      context_projection_calibration.rb
+      context_projection_diagnostics.rb
+      context_projection_retention.rb
       epoch_tool_compactation.rb
       inbox.rb
       shorten_tools.rb

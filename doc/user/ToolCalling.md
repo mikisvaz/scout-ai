@@ -252,11 +252,16 @@ agent.option :tool_choice, {type: 'function', function: {name: 'search'}}
 It is dropped after the first tool round (each re-entry of the loop starts
 from the model's own choice).
 
-### Clearing tools
+### Clearing earlier tool traces
 
 ```text
 clear_tools: true
 ```
+
+In normal prompt compilation this removes earlier tool-call/output messages
+from the model view, not the stored chat or the tool declarations. It is not
+a way to revoke tool access. See [ManagingContext.md](ManagingContext.md)
+and [Delegation.md](Delegation.md) for continuation semantics.
 
 ---
 

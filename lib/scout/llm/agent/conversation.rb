@@ -73,8 +73,8 @@ module LLM
     end
 
     # Ask one specialist with a plain-text prompt, opening (or resuming) the
-    # conversation first. `conversation: nil` is the one-shot form: it maps
-    # to the 'default' slot AFTER normalization, exactly like `ask_agent`.
+    # conversation first. `conversation: nil` maps to the persistent 'default'
+    # slot for this specialist; subsequent calls can resume that same slot.
     # The prompt must be a String; role-looking text cannot smuggle control
     # messages because the prompt is appended with Agent#user.
     def ask_conversation(name, prompt, conversation: nil, inherit: 'tools',

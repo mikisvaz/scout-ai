@@ -58,6 +58,8 @@ module LLM
         @calls = []
         @setup = nil
         @tool_definitions = {}
+        @tool_annotations = {}
+        @execution_tools = {}
         self
       end
 
@@ -83,8 +85,9 @@ module LLM
 
       #{{{ ask
 
-      # Tool definitions resolved for the last ask (same {name => [obj, def]}
-      # shape the real backends build), for assertions.
+      # Model-facing tool definitions resolved for the last ask (same
+      # {name => [obj, def]} shape the real backends send to the provider,
+      # after prompt strategies projected them), for assertions.
       def tool_definitions
         @tool_definitions ||= {}
       end
@@ -94,9 +97,24 @@ module LLM
         options = IndiferentHash.setup(options.dup)
 
         # Mirror Backend::ClassMethods: resolve tool:/kb:/association:
-        # directives (and explicit options[:tools]) once per ask. LLM.tools
-        # consumes the directive messages, so resolve before recording.
-        @tool_definitions = LLM::Mock.tools(messages, options)
+        # directives (and explicit options[:tools]) once per ask, then let
+        # the prompt strategies project the model-facing definitions on
+        # request-local copies. LLM.tools consumes the directive messages,
+        # so resolve before recording.
+        tools = LLM::Mock.tools(messages, options)
+        effective_tools = Chat.local_tool_definitions(tools)
+        # The mock runs the configured strategies against an EMPTY chat: it
+        # projects the tool schema exactly as the real backend does (and so
+        # tool-facing strategies like declare_intent behave identically),
+        # but a strategy that inspected the actual conversation would see
+        # nothing here - such a strategy behaves differently under the
+        # mock than under a real backend.
+        Chat.prepare_prompt(Chat.setup([]), options[:prompt_strategies], options, tools: effective_tools)
+        @tool_definitions = effective_tools
+        @tool_annotations = Chat.tool_annotations(tools, effective_tools)
+        # Execution keeps the canonical definitions (plus strategy-invented
+        # tools), mirroring the real backend's process_response input.
+        @execution_tools = Chat.execution_tool_definitions(tools, effective_tools)
 
         tool_calls, response = [], []
         round_messages = messages
@@ -122,9 +140,10 @@ module LLM
               # ..., save_file: save_file, &block)) so the <base>.jobs sidecar
               # and per-round saves work during tool rounds; the mock must do
               # the same or tool-round probes/tests silently lose both.
-              new_calls = LLM.process_calls(tool_definitions, script_calls,
+              new_calls = LLM.process_calls(@execution_tools, script_calls,
                                             save_file: options[:save_file],
-                                            request_context: options[:request_context], &block).flatten
+                                            request_context: options[:request_context],
+                                            annotations: @tool_annotations, &block).flatten
               tool_calls.concat new_calls
               # next round sees the original messages plus the tool call
               # round, exactly like Backend#chain_tools does

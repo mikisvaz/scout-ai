@@ -390,7 +390,7 @@ module LLM
         end.compact
 
         save_file = options[:save_file]
-        tool_call_outputs = LLM.process_calls(tools, tool_calls, save_file: save_file, request_context: options[:request_context], &block)
+        tool_call_outputs = LLM.process_calls(tools, tool_calls, save_file: save_file, request_context: options[:request_context], annotations: options[:tool_annotations], &block)
 
         output = response['output'].collect do |output|
           case output['type']
@@ -565,10 +565,28 @@ module LLM
 
         scope = reasoning_scope(options)
         projection = serialization_prompt(messages, scope, options)
-        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, save_file: save_file)
+        # Tool declarations are part of the request, not part of the
+        # history: extract them before the prompt strategies, so a strategy
+        # projects the capabilities the model is offered as well as the
+        # messages it is shown. The extraction consumes the declaration
+        # messages (tool:, kb:, mcp:, introduce:, association:).
+        tools = tools(projection, options)
+        # Strategies operate on request-local copies: shared definition
+        # sources (the MCP server cache, the agent's tool registry) keep
+        # their canonical schema.
+        effective_tools = Chat.local_tool_definitions(tools)
+        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, tools: effective_tools, save_file: save_file)
+        # Behavioural annotations are the properties the strategies added
+        # to the projected definitions; dispatch strips them from the
+        # model's arguments before execution.
+        annotations = Chat.tool_annotations(tools, effective_tools)
+        # Execution keeps the canonical schemas: strategies project the
+        # model-facing representation, not the execution contract.
+        # Strategy-invented tools (projection only) use their projected
+        # definition for execution too, since they have no canonical form.
+        execution_tools = Chat.execution_tool_definitions(tools, effective_tools)
         formatted_prompt = serialize_prompt(prompt)
-        tools = tools(formatted_prompt, options)
-        Log.medium pre_message + "Tools: #{Log.fingerprint tools.keys}" if tools
+        Log.medium pre_message + "Tools: #{Log.fingerprint effective_tools.keys}" if effective_tools
 
         request_context = RequestContext.augment(request_context, backend: (self::TAG rescue nil), model: options[:model])
 
@@ -582,7 +600,7 @@ module LLM
 
           response = begin
                        Log.medium pre_message + "Calling #{self}: #{Log.fingerprint(options.except(:tools))}}"
-                       query(client, formatted_prompt, tools, options)
+                       query(client, formatted_prompt, effective_tools, options)
                      rescue Exception => e
                        Log.debug 'Asking error. Options: ' + "\n" + JSON.pretty_generate(options.except(:tools))
                        begin
@@ -630,10 +648,10 @@ module LLM
         end
 
 
-        response_options = options.merge(save_file: save_file, request_context: request_context)
+        response_options = options.merge(save_file: save_file, request_context: request_context, tool_annotations: annotations)
         output = begin
                    return response if return_response
-                   process_response messages, response, tools, response_options, &block
+                   process_response messages, response, execution_tools, response_options, &block
                  rescue Exception => e
 
                    Log.debug pre_message + 'Processing response error. Options: ' + "\n" + JSON.pretty_generate(options.except(:tools))

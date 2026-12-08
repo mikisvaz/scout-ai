@@ -129,7 +129,7 @@ module LLM
           next
         when 'tool_use'
           tool_call = parse_tool_call(output)
-          LLM.process_calls(tools, [tool_call], save_file: options[:save_file], request_context: options[:request_context], &block)
+          LLM.process_calls(tools, [tool_call], save_file: options[:save_file], request_context: options[:request_context], annotations: options[:tool_annotations], &block)
         when 'web_search_call'
           next
         else

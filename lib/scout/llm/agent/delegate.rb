@@ -24,14 +24,16 @@ module LLM
 
     # Ask a specialist using a plain-text prompt.
     #
-    # With no conversation identifier this is a one-shot call. With an
-    # identifier, later calls continue the same specialist instance. The
-    # inheritance policy seeds a new call or conversation after the
-    # specialist's own start_chat:
+    # Omit the identifier to use the specialist's persistent 'default' slot.
+    # Reuse an identifier to continue; use a new name for independent work.
+    # The inheritance policy seeds a new conversation after the specialist's
+    # own start_chat:
     #
-    # - none:         no context from the caller
-    # - tools:        only declarative tooling from the caller's task chat
-    # - conversation: the caller's complete task chat
+    # - none:         no caller chat context
+    # - tools:        declarative tooling from the caller's whole current chat
+    # - conversation: caller context beyond its own start_chat
+    # - clear_tools:  seeds like conversation; on continuation, omits earlier
+    #                 tool-call/output messages from the model context
     #
     # ScoutCoder: Agent#prompt parses String input as Scout chat-file syntax.
     # Delegated prompts must instead be appended with Agent#user so role-looking
@@ -75,25 +77,26 @@ module LLM
         conversation: {
           type: 'string',
           pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]*$',
-          description: 'Optional conversation or chat identifier; reuse it with the same agent to continue that conversation across several rounds. Two asks of the same round onto one conversation (two nameless asks share the default) conflict: the whole delegation batch of that round returns errors'
+          description: 'Conversation name, scoped to this caller and specialist. Omit to use the persistent default slot, not a fresh conversation. Use a new name for independent work; reuse a name to continue. Only one ask per conversation in a round: a collision rejects the delegation batch.'
         },
         inherit: {
           type: 'string',
           enum: SOCIAL_INHERIT_MODES,
           default: 'tools',
-          description: "Context copied only when starting the call or named conversation: 'none' uses only the specialist start_chat, 'tools' also copies caller task tooling, and 'conversation' copies the caller task conversation; 'clear_tools' copies the caller conversation too and, when continuing an existing conversation, drops earlier tool-call traces from the model context only (the stored chat keeps them)"
+          description: "At creation: 'none' uses the specialist start_chat without caller chat context; 'tools' (default) adds declarative tooling from the caller's whole current chat; 'conversation' adds caller context beyond its start_chat. 'clear_tools' seeds like 'conversation' if new. On continuation, only 'clear_tools' changes context: it omits earlier tool-call/output messages from the model view, not the saved chat. Other modes do not reseed or update tools."
         }
       }
 
       description = <<-EOF
-Ask another agent and receive only its text answer. Omit `conversation` for an
-independent one-shot call. Set `conversation` to a name and reuse the same name
-with the same agent for follow-up turns. `inherit` controls how a new call or
-named conversation is initialized, and follow-up turns retain their own
-history, except `inherit: 'clear_tools'`, which also acts when continuing a
-named conversation: it drops that conversation's earlier tool-call traces from
-the model context only (the stored chat keeps them). The specialist's own
-start_chat is always applied first.
+Ask a specialist and receive its text answer with delegation provenance.
+Choose a new conversation name for independent work, or reuse a name for a
+follow-up. Omitted names use the same persistent 'default' slot per specialist.
+Use 'none' for a self-contained assignment, 'tools' to share declarative tooling,
+or 'conversation' when the specialist needs the caller's investigation history.
+Continue with 'clear_tools' after a completed phase when its earlier tool traces
+are no longer needed; keep them when diagnosing or reviewing prior operations.
+The specialist's start_chat comes first. Inheritance does not continuously sync
+chats, guarantee identical runtime tools, or grant access to referenced files.
       EOF
 
       definition = LLM.tool_definition(task_name, description, properties,

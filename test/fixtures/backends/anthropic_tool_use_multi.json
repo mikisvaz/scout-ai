@@ -1,0 +1,26 @@
+{
+  "id": "msg_mock_anthropic_multi_001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5",
+  "stop_reason": "tool_use",
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_mock_multi_1",
+      "name": "get_current_temperature",
+      "input": {
+        "location": "London",
+        "unit": "Celsius",
+        "intent": "check the weather for the umbrella question",
+        "principle": "P06"
+      }
+    }
+  ],
+  "usage": {
+    "input_tokens": 34,
+    "output_tokens": 20,
+    "cache_read_input_tokens": 2,
+    "cache_creation_input_tokens": 1
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "msg_mock_anthropic_intent_001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5",
+  "stop_reason": "tool_use",
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_mock_intent_1",
+      "name": "get_current_temperature",
+      "input": {
+        "location": "London",
+        "unit": "Celsius",
+        "intent": "check whether the caller needs an umbrella"
+      }
+    }
+  ],
+  "usage": {
+    "input_tokens": 32,
+    "output_tokens": 18,
+    "cache_read_input_tokens": 2,
+    "cache_creation_input_tokens": 1
+  }
+}
