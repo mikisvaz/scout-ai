@@ -3,6 +3,7 @@ require 'digest'
 require_relative 'epoch_tool_compactation'
 require_relative 'context_projection_diagnostics'
 require_relative 'context_projection_calibration'
+require_relative 'context_projection_retention'
 
 module Chat
   module ContextProjection
@@ -47,7 +48,8 @@ module Chat
                reasoning_tokens: nil, recent_rounds: nil, recent_tokens: nil, max_chars: nil,
                safety_margin: nil, estimate_bias: 0, trace: nil,
                trigger_ratio: nil, recover_ratio: nil, hard_ratio: nil,
-               emergency_recover_ratio: nil, gain_ratio: nil, epoch_rounds: nil, calibration_window: nil, **legacy)
+               emergency_recover_ratio: nil, gain_ratio: nil, epoch_rounds: nil, calibration_window: nil,
+               receipt_mode: nil, receipt_bytes: nil, **legacy)
       trace= true
       unknown = legacy.keys - LEGACY_OPTIONS
       raise ArgumentError, "Unknown projection options #{unknown.inspect}" unless unknown.empty?
@@ -91,11 +93,17 @@ module Chat
       chars = Integer(max_chars || ToolCompaction.setting(:tool_compaction_max_chars, (window / 100).clamp(256, 1200)))
       raise ArgumentError, 'invalid working set or receipt size' unless rounds >= 1 && (0..capacity).cover?(suffix) &&
         (0..capacity).cover?(reasoning) && chars >= 64
+      # Existing chats must be replayed with the policy that generated their pt.
+      # Opt in for a new conversation, not midway through a retrospective replay.
+      receipt_mode = (receipt_mode || ENV.fetch('TOOL_PROJECTION_RECEIPT_MODE', 'legacy')).to_s
+      receipt_bytes = Integer(receipt_bytes || ENV.fetch('TOOL_PROJECTION_RECEIPT_BYTES', [chars, 512].min.to_s))
+      raise ArgumentError, 'invalid receipt mode or byte budget' unless Retention::MODES.include?(receipt_mode) && receipt_bytes >= 64
       {capacity: capacity, context: window, reserve: reserve, bias: bias, overhead: overhead, safety: safety,
        hard: (capacity * hard).floor, emergency_recover: (capacity * emergency_recover).floor, trace: %w[1 true yes].include?(trace.to_s.downcase),
        trigger: (capacity * trigger).floor, recover: (capacity * recover).floor, gain: (capacity * gain).ceil,
        recent_rounds: rounds, recent_tokens: suffix, reasoning: reasoning, chars: chars,
-       epoch_rounds: epoch, input_target: preferred, operating: operating, input_ceiling: ceiling, calibration_window: calibration_window}
+       epoch_rounds: epoch, input_target: preferred, operating: operating, input_ceiling: ceiling, calibration_window: calibration_window,
+       receipt_mode: receipt_mode, receipt_bytes: receipt_bytes}
     end
 
     def field(m, k)
@@ -282,6 +290,7 @@ module Chat
         @inferences = []
         @announced = false
         @events = []
+        @representatives = {}
         @pressure = nil
         @next_epoch = @p[:epoch_rounds] if @p[:epoch_rounds].positive?
         @last_epoch_review = @last_epoch_settlement = nil
@@ -489,6 +498,25 @@ module Chat
         extended[:saved] > plan[:saved] ? extended : plan
       end
 
+      # Check the canonical prefix available at this settlement, not future rows.
+      # Small or ambiguous identifiers are conservatively protected.
+      def referenced_call?(id, call_message, result_message)
+        return true if id.length < 8
+        @history.any? do |round|
+          round.raw.any? do |m|
+            !m.equal?(call_message) && !m.equal?(result_message) && m.to_json.include?(id)
+          end
+        end
+      end
+
+      def retention_summary
+        totals = Hash.new(0)
+        @events.each do |event|
+          (event[:retention] || {}).each { |key, value| totals[key] += value }
+        end
+        {mode: @p[:receipt_mode], receipt_bytes: @p[:receipt_bytes], settled: totals}
+      end
+
       # Pure candidate construction: no mutation of the history, frontier,
       # notice state or token accounting until a candidate has been selected.
       def settlement_plan(boundary, target, emergency:, urgent:, relax_reasoning: false)
@@ -497,24 +525,43 @@ module Chat
         cursor = @frontier
         first_changed = nil
         blocked = nil
+        mode = @p[:receipt_mode]
+        representatives = @representatives.dup
+        retention = Hash.new(0)
         while cursor < boundary && @total - saved > target
           r = @history[cursor]
           keep = !relax_reasoning && @thoughts.last - @thoughts[cursor] <= @p[:reasoning]
-          candidate = ContextProjection.shorten(r, keep, @p[:chars])
+          additions = {}
+          counts = Hash.new(0)
+          candidate = if mode == 'legacy'
+                        ContextProjection.shorten(r, keep, @p[:chars])
+                      else
+                        Retention.shorten(r, keep, @p[:receipt_bytes], mode: mode,
+                                          representatives: representatives, additions: additions,
+                                          counts: counts, referenced: method(:referenced_call?))
+                      end
           cost = ContextProjection.size(candidate)
           if cost < r.view_cost
             first_changed ||= cursor
             # Include the once-only notice in the planning budget rather than
             # accidentally stopping just above the target or hard capacity.
             if !@announced && pending.empty?
-              candidate = [NOTICE, *candidate]
-              cost += ContextProjection.size([NOTICE])
+              notice = mode == 'legacy' ? NOTICE : Retention::NOTICE
+              candidate = [notice, *candidate]
+              cost += ContextProjection.size([notice])
             end
             pending << [r, candidate, cost]
             saved += r.view_cost - cost
+            representatives.merge!(additions)
+            counts.each { |key, value| retention[key] += value }
           elsif keep && r.thought.positive? && r.raw.any? { |m| ContextProjection.field(m, :_round) }
             blocked = cursor
             break # Never skip a reconsiderable packet and return behind the frontier.
+          elsif mode != 'legacy' && r.view.equal?(r.raw)
+            # This exact round will be immutable if the plan commits. A failed
+            # candidate or a prior preview must not invent a representative.
+            representatives.merge!(additions)
+            retention[:exact] += r.pairs.size
           end
           cursor += 1
         end
@@ -524,7 +571,7 @@ module Chat
         @pressure[:attempts] << attempt
         @pressure[:last_attempt] = attempt
         {pending: pending, saved: saved, cursor: cursor, first_changed: first_changed,
-         blocked: blocked, attempt: attempt}
+         blocked: blocked, attempt: attempt, representatives: representatives, retention: retention}
       end
 
       def commit_settlement(plan)
@@ -542,6 +589,10 @@ module Chat
           @events.last.merge!(inference_rounds: @inferences.size, epoch_growth: @pressure[:epoch_growth],
                               headroom_after: @p[:capacity] - (@total - saved),
                               recovery_shortfall: [@total - saved - attempt[:target], 0].max)
+        end
+        if @p[:receipt_mode] != 'legacy'
+          @events.last[:retention] = plan[:retention].dup
+          @representatives = plan[:representatives]
         end
         @announced = true
         pending.each { |r, v, c| r.view, r.view_cost = v, c }
@@ -645,6 +696,7 @@ module Chat
                   residual_median: calibration.median(residuals), calibration: calibration.summary(planner.events.size),
                   physical_headroom_est: p[:capacity] - planner.total,
                   operational_headroom_est: p[:operating] - planner.total}
+          plan[:retention] = planner.retention_summary if p[:receipt_mode] != 'legacy'
           Diagnostics.emit('plan', plan)
           Diagnostics.observe(save_file, view, plan.merge(events: planner.events), calibration.last_observation)
         rescue StandardError => e
