@@ -10,7 +10,8 @@ class TestContextProjection < Test::Unit::TestCase
   end
 
   def project(messages, **options)
-    Chat.context_projection(messages, context_tokens: 32_768, **options)
+    Chat.context_projection(messages, **{context_tokens: 32_768, receipt_mode: 'legacy',
+                                         receipt_retirement: false}.merge(options))
   end
 
   def test_dispatch_and_isolation

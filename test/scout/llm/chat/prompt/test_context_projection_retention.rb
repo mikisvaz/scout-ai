@@ -112,7 +112,7 @@ class TestContextProjectionRetention < Test::Unit::TestCase
 
   def test_settlement_is_causal_and_immutable_and_does_not_mutate_chat
     opts = {context_tokens: 32_768, epoch_rounds: 8, recent_rounds: 2, recent_tokens: 2000,
-            reasoning_tokens: 0, calibration_window: 0, receipt_mode: 'selective'}
+            reasoning_tokens: 0, calibration_window: 0, receipt_mode: 'selective', receipt_retirement: false}
     history = [{role: :user, content: 'investigate'}]
     previous_events = []
     previous_receipts = []

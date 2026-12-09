@@ -4,6 +4,7 @@ require_relative 'epoch_tool_compactation'
 require_relative 'context_projection_diagnostics'
 require_relative 'context_projection_calibration'
 require_relative 'context_projection_retention'
+require_relative 'context_projection_retirement'
 
 module Chat
   module ContextProjection
@@ -49,11 +50,12 @@ module Chat
                safety_margin: nil, estimate_bias: 0, trace: nil,
                trigger_ratio: nil, recover_ratio: nil, hard_ratio: nil,
                emergency_recover_ratio: nil, gain_ratio: nil, epoch_rounds: nil, calibration_window: nil,
-               receipt_mode: nil, receipt_bytes: nil, **legacy)
+               receipt_mode: nil, receipt_bytes: nil, receipt_retirement: nil,
+               receipt_high_ratio: nil, receipt_low_ratio: nil, **legacy)
       trace= true
       unknown = legacy.keys - LEGACY_OPTIONS
       raise ArgumentError, "Unknown projection options #{unknown.inspect}" unless unknown.empty?
-      window = Integer(context_tokens || ToolCompaction.setting(:tool_context_tokens, 100_000))
+      window = Integer(context_tokens || ToolCompaction.setting(:tool_context_tokens, 130_000))
       raise ArgumentError, 'context_tokens must be positive' unless window.positive?
       rounds, share = interpolate(RETENTION_ANCHORS, window)
       trigger, recover, gain = interpolate(SETTLEMENT_ANCHORS, window)
@@ -81,9 +83,12 @@ module Chat
       safety = Integer(safety_margin || cold_safety)
       calibration_window = Integer(calibration_window || ENV.fetch('TOOL_PROJECTION_CALIBRATION_WINDOW', '4'))
       raise ArgumentError, 'calibration_window must be nonnegative' if calibration_window.negative?
-      preferred = Integer(input_target || ToolCompaction.setting(:tool_input_target, epoch.positive? ? (window * 0.80).floor : window))
-      raise ArgumentError, 'input_target must be positive' unless preferred.positive?
       ceiling = window - reserve - safety
+      # Leave 15% of the safe input ceiling for epoch growth, independently
+      # of the uncertainty margin and generation reserve. Adaptive mode keeps
+      # its historical hard-target semantics.
+      preferred = Integer(input_target || ToolCompaction.setting(:tool_input_target, epoch.positive? ? (ceiling * 85 / 100) : window))
+      raise ArgumentError, 'input_target must be positive' unless preferred.positive?
       capacity = (epoch.positive? ? ceiling : [preferred, window - reserve].min - safety) - overhead - bias
       operating = [[preferred, ceiling].min - overhead - bias, capacity].min.clamp(0, [capacity, 0].max)
       raise ArgumentError, 'invalid capacity or reserves' unless capacity.positive? && [reserve, overhead, safety].min >= 0
@@ -94,16 +99,27 @@ module Chat
       raise ArgumentError, 'invalid working set or receipt size' unless rounds >= 1 && (0..capacity).cover?(suffix) &&
         (0..capacity).cover?(reasoning) && chars >= 64
       # Existing chats must be replayed with the policy that generated their pt.
-      # Opt in for a new conversation, not midway through a retrospective replay.
-      receipt_mode = (receipt_mode || ENV.fetch('TOOL_PROJECTION_RECEIPT_MODE', 'legacy')).to_s
-      receipt_bytes = Integer(receipt_bytes || ENV.fetch('TOOL_PROJECTION_RECEIPT_BYTES', [chars, 512].min.to_s))
+      # These defaults apply to new conversations; pin the previous policy
+      # explicitly when reconstructing an older transcript.
+      receipt_mode = (receipt_mode || ENV.fetch('TOOL_PROJECTION_RECEIPT_MODE', 'bounded')).to_s
+      receipt_bytes = Integer(receipt_bytes || ENV.fetch('TOOL_PROJECTION_RECEIPT_BYTES', '512'))
       raise ArgumentError, 'invalid receipt mode or byte budget' unless Retention::MODES.include?(receipt_mode) && receipt_bytes >= 64
+      retirement = receipt_retirement.nil? ? ENV.fetch('TOOL_PROJECTION_RECEIPT_RETIREMENT', 'true') : receipt_retirement
+      retirement = retirement.to_s.downcase
+      raise ArgumentError, 'invalid receipt_retirement flag' unless %w[1 true yes 0 false no].include?(retirement)
+      retirement = %w[1 true yes].include?(retirement)
+      receipt_high = Float(receipt_high_ratio || ENV.fetch('TOOL_PROJECTION_RECEIPT_HIGH_RATIO', '0.25'))
+      receipt_low = Float(receipt_low_ratio || ENV.fetch('TOOL_PROJECTION_RECEIPT_LOW_RATIO', '0.125'))
+      unless 0 <= receipt_low && receipt_low < receipt_high && receipt_high < 1
+        raise ArgumentError, 'invalid receipt retirement ratios'
+      end
       {capacity: capacity, context: window, reserve: reserve, bias: bias, overhead: overhead, safety: safety,
        hard: (capacity * hard).floor, emergency_recover: (capacity * emergency_recover).floor, trace: %w[1 true yes].include?(trace.to_s.downcase),
        trigger: (capacity * trigger).floor, recover: (capacity * recover).floor, gain: (capacity * gain).ceil,
        recent_rounds: rounds, recent_tokens: suffix, reasoning: reasoning, chars: chars,
        epoch_rounds: epoch, input_target: preferred, operating: operating, input_ceiling: ceiling, calibration_window: calibration_window,
-       receipt_mode: receipt_mode, receipt_bytes: receipt_bytes}
+       receipt_mode: receipt_mode, receipt_bytes: receipt_bytes, receipt_retirement: retirement,
+       receipt_high_ratio: receipt_high, receipt_low_ratio: receipt_low}
     end
 
     def field(m, k)
@@ -279,6 +295,8 @@ module Chat
     end
 
     class Planner
+      include ReceiptRetirement
+
       attr_reader :total, :reviews, :frontier, :events, :pressure
       def initialize(policy)
         @p = policy
@@ -321,6 +339,16 @@ module Chat
       end
 
       def review(round, inference)
+        # Preserve the ordinary planner and its acceptance criteria. Secondary
+        # retirement runs only at a review, an existing rewrite or a last-resort
+        # capacity failure. Capture the due boundary before the clock advances.
+        due = @p[:epoch_rounds].positive? && inference && @inferences.size >= @next_epoch
+        reviews_before = @reviews
+        review_history(round, inference)
+        review_receipts(boundary: due || @reviews > reviews_before)
+      end
+
+      def review_history(round, inference)
         return append_epoch(round, inference) if @p[:epoch_rounds].positive?
 
         p90 = @bursts.sort[(@bursts.size * 0.9).ceil - 1].to_i
@@ -638,6 +666,21 @@ module Chat
 
       def finish
         if @total > @p[:capacity]
+          # Failure must be diagnosable even though project cannot emit its
+          # ordinary plan. Never let diagnostics mask the original exception.
+          if Diagnostics.enabled?
+            begin
+              Diagnostics.emit('capacity_failure', {
+                context: @p[:context], capacity: @p[:capacity], projected_history_est: @total,
+                input_est: @total + @p[:overhead] + @p[:bias], reserve: @p[:reserve],
+                safety: @p[:safety], overhead: @p[:overhead], bias: @p[:bias],
+                frontier: @frontier, scheduler: scheduler, last_pressure: @pressure,
+                receipt_retirement: receipt_retirement_summary, last_events: @events.last(4),
+                projected_categories: Diagnostics.breakdown(@history.flat_map(&:view))})
+            rescue StandardError
+              # Diagnostics are observational only.
+            end
+          end
           raise ArgumentError, "Context projection needs #{@total} estimated history tokens; capacity #{@p[:capacity]} after reserves. Dialogue, receipts or active replay exceed the available space."
         end
         @history.flat_map(&:view)
@@ -697,6 +740,7 @@ module Chat
                   physical_headroom_est: p[:capacity] - planner.total,
                   operational_headroom_est: p[:operating] - planner.total}
           plan[:retention] = planner.retention_summary if p[:receipt_mode] != 'legacy'
+          plan[:receipt_retirement] = planner.receipt_retirement_summary if p[:receipt_retirement]
           Diagnostics.emit('plan', plan)
           Diagnostics.observe(save_file, view, plan.merge(events: planner.events), calibration.last_observation)
         rescue StandardError => e

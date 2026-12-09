@@ -6,7 +6,7 @@ class TestContextProjectionEpochs < Test::Unit::TestCase
 
   def policy(**options)
     P.policy(**{context_tokens: 131_072, input_target: 95_000, request_overhead_tokens: 18_000,
-               epoch_rounds: 20, trace: false}.merge(options))
+               epoch_rounds: 20, receipt_mode: 'legacy', receipt_retirement: false, trace: false}.merge(options))
   end
 
   def packet(i, chars: 5800, opaque: false)

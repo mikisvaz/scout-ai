@@ -19,7 +19,7 @@ class TestContextProjectionSettlement < Test::Unit::TestCase
   end
 
   def controlled_policy(capacity, recent: 2)
-    P.policy(context_tokens: 70_000).merge(capacity: capacity, trigger: (capacity * 0.95).floor,
+    P.policy(context_tokens: 70_000, receipt_mode: 'legacy', receipt_retirement: false).merge(capacity: capacity, trigger: (capacity * 0.95).floor,
       recover: (capacity * 0.65).floor, emergency_recover: (capacity * 0.80).floor,
       hard: (capacity * 0.98).floor, gain: (capacity * 0.20).ceil,
       recent_rounds: recent, recent_tokens: 0, reasoning: capacity, chars: 128, trace: false)

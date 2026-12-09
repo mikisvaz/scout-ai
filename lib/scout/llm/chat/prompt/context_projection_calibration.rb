@@ -6,7 +6,11 @@ module Chat
       attr_reader :last_observation
 
       def initialize(base, options)
-        @base, @options = base, options
+        @base = base
+        # The preferred target is resolved from the initial safety floor.
+        # Learning a larger uncertainty margin tightens the safe ceiling, not
+        # the configured preference itself. policy clamps operating to fit.
+        @options = options.merge(input_target: base[:input_target])
         @window = base[:calibration_window]
         @explicit_overhead = options[:request_overhead_tokens] || ToolCompaction.setting(:tool_request_overhead_tokens, nil)
         @recent = []
