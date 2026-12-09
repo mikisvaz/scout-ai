@@ -508,6 +508,81 @@ The grammar is pinned by
 (`test_path_list_root_selector_lists_the_kind_root`,
 `test_path_dispatch_passes_root_selector_to_custom_operation`).
 
+## 8.5 Canonical path form: one extension is an alias, two are rejected
+
+A virtual path names a **resource** within a kind, not a physical
+filename. When a kind declares a physical file `"extension"` (`.rb`,
+`.py`, …), the extension belongs to the physical mapping only: the
+canonical virtual name of the physical file `P.<ext>` is `P`.
+
+The engine enforces this at the shared resolution/inverse-mapping
+boundary (`path_canonical`), not per operation, and every
+identity-dependent step sees the canonical form only:
+
+- `P` and `P.<ext>` address the **same** resource: the same physical
+  file, the same `doc_id`/receipt identity, and the same cache entry.
+  Writing either spelling writes exactly one file; reading either
+  spelling returns the same content.
+- `P.<ext>.<ext>` (and longer repetitions) is **rejected** with
+  `ParameterException` — `Invalid path for kind <kind>: "<value>"
+  repeats the .<ext> extension; use the canonical virtual path "<P>"
+  (the .<ext> extension is implicit in physical filenames)` — before
+  authorization, conflict checks or any mutation. No file is created,
+  written or removed.
+- Only the kind's **declared** extension is considered. Other dots are
+  ordinary name characters: `data.environments` keeps every dot, and a
+  compound declared extension such as `tar.gz` is matched as a whole.
+- `path_list` (and any inverse mapping) emits canonical names only: a
+  physical `P.<ext>` file is listed as `P`, so every listed name
+  round-trips to exactly the listed resource. List **prefixes** follow
+  the same rule (`sub.<ext>` addresses the `sub` subtree). The
+  enumeration base of a relative prefix is what gets authorized.
+- Kinds without a declared extension perform **no aliasing at all**:
+  dotted names are legitimate verbatim virtual names.
+- Kinds with a custom `"resolve"` hook own their mapping: paths reach
+  the resolver verbatim and the engine applies no extension rule.
+
+Normalization precedes everything identity-dependent — authorization,
+conflict/destination-collision checks, receipts (`doc_id`), custom
+handler arguments — so no operation can observe or act on a
+noncanonical spelling. Custom operations and kind hooks (`validate`,
+`smoke`, `:content`/`:full` handlers) receive the canonical path.
+
+### Legacy malformed artifacts
+
+A physical `P.<ext>.<ext>` file left behind by earlier defective
+writers is never silently renamed, deleted, re-targeted or aliased:
+
+- a canonical request never selects it: reading `P` when only
+  `P.<ext>.<ext>` exists reports the canonical file as missing, never
+  the artifact;
+- when both `P.<ext>` and `P.<ext>.<ext>` exist, `path_read`,
+  `path_write`, `path_edit` and `path_patch` attach a
+  `legacy_artifact` note to the result naming the artifact (the
+  canonical file is still the one used); `path_list` surfaces the
+  artifact verbatim rather than hiding it or presenting a misleading
+  canonical name;
+- the artifact is not addressable through the kind (the doubled
+  extension is rejected), so no engine operation can overwrite or
+  remove it.
+
+**Recovery** is an explicit authorized physical-file operation (for
+example the Workspace file tools): copy the artifact's content to the
+canonical physical file `P.<ext>` and delete `P.<ext>.<ext>`. The
+resource is then addressed canonically with no further diagnostic.
+The engine never performs this move itself.
+
+The rule is pinned by
+`test/scout/llm/agent/test_path_canonical.rb`
+(alias identity and single-file writes, doubled-extension rejection
+across every operation, canonical listing and round-trips through
+move/rename/promote/validate/custom run, legacy-artifact diagnosis and
+recovery, `.py`/compound/extensionless/resolver kinds, listing-prefix
+containment, missing-path diagnostics and exported schemas) and
+`test/scout/llm/agent/test_path.rb`
+(`test_path_list_root_selector_lists_the_kind_root`, now asserting
+canonical emission).
+
 ## 9. Callback contract and trust boundary
 
 Callbacks run **only after** kind validation, path resolution,

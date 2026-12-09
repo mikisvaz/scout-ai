@@ -160,9 +160,9 @@ module LLM
 
       def path_edit(args)
         kind = path_argument(args, "kind")
-        path = path_reject_root_selector!("path_edit", path_argument(args, "path"))
-        selector = path_argument(args, "selector")
-        replacement = path_argument(args, "replacement")
+        path = path_canonical(kind, path_reject_root_selector!("path_edit", path_argument(args, "path", "path_edit")))
+        selector = path_argument(args, "selector", "path_edit")
+        replacement = path_argument(args, "replacement", "path_edit")
         location = args["location"]
 
         raise ParameterException, "Context compactation tag detected in replacement (#{Chat::COMPACTATION_MESSAGE}); old tool calls are stale and may need to be re-derived." if replacement && replacement.include?(Chat::COMPACTATION_MESSAGE)
@@ -221,6 +221,8 @@ module LLM
           "changed" => original != final_content,
           "content" => final_content
         }
+        note = path_legacy_artifact_note(kind, target)
+        canonical["legacy_artifact"] = note if note
         payload.each_with_object(canonical) do |(key, value), result|
           result[key] = value unless canonical.key?(key)
         end

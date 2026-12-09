@@ -1433,11 +1433,19 @@ class TestPathContracts < Test::Unit::TestCase
 
     listing = ->(path) { @agent.path_list({"kind" => "rbkind"}.merge(path || {})) }
 
-    expected = ["alpha.rb", "sub/beta.rb"]
+    # Canonical emission (path_canonical inverse): a physical P.rb file is
+    # listed under its extensionless canonical virtual name, so every
+    # emitted name round-trips through the kind to exactly the listed
+    # resource (inverse mappings never emit malformed names).
+    expected = ["alpha", "sub/beta"]
     assert_equal expected, listing.call(nil), "omitted path lists the root"
     assert_equal expected, listing.call("path" => ""), "empty prefix lists the root"
     assert_equal expected, listing.call("path" => "."), "dot selector lists the root"
     assert_equal expected, listing.call("path" => "./"), "dot-slash selector lists the root"
+
+    # Round-trip: each listed name reads back the same physical file.
+    assert_equal "x\n", @agent.path_read("kind" => "rbkind", "path" => "alpha")["content"]
+    assert_equal "y\n", @agent.path_read("kind" => "rbkind", "path" => "sub/beta")["content"]
   end
 
   # Fix 3, dispatch exemption: path_dispatch applies no root-selector

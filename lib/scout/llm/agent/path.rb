@@ -1012,7 +1012,10 @@ module LLM
 
       if custom
         authorization = custom.fetch("authorization", :write)
-        path = path_argument(args, "path")
+        path = path_canonical(kind, path_argument(args, "path", operation))
+        # Handlers and downstream payload keys observe the CANONICAL
+        # identity, not the caller's spelling.
+        args = args.merge("path" => path)
         location = args["location"]
         path_map = args["path_map"] || DEFAULT_PATH_MAP
         target = resolve_path(kind, path, location, path_map)
@@ -1054,7 +1057,12 @@ module LLM
         },
         "path" => {
           "type" => "string",
-          "description" => "Path within the selected kind."
+          "description" => "Path within the selected kind, relative to the kind root. " \
+                           "Required. Kinds with a declared file extension keep that " \
+                           "extension implicit: address the resource by its " \
+                           "extensionless name (a single trailing declared extension " \
+                           "is accepted as the same resource; a doubled extension is " \
+                           "rejected)."
         }
       }
 
@@ -1085,7 +1093,10 @@ module LLM
         # a relative subdirectory lists that subtree.  The parameter keeps
         # the base spelling; only its description is specialized here.
         properties["path"]["description"] =
-          "Optional subdirectory within the selected kind; omit to list the kind root."
+          "Optional subdirectory prefix within the selected kind; omit or use " \
+          "a root selector ('.', './') to list the whole kind root. Prefixes " \
+          "follow the same canonical form as paths (declared file extensions " \
+          "are implicit)."
       when "write"
         properties["content"] = {
           "type" => "string",
@@ -1220,6 +1231,16 @@ module LLM
       # below still limits them to the configured location root.
       return path.to_s if root.is_a?(String) && path.to_s.start_with?(File::SEPARATOR)
 
+      # Canonicalize BEFORE the physical extension mapping (see
+      # path_canonical): every consumer of the kind's extension mapping -
+      # file targets, relocation endpoints, promotion destinations and
+      # custom-operation dispatch - must address the same canonical
+      # resource, and the identity-dependent work downstream
+      # (authorization, conflict checks, result identity) must all see the
+      # canonical form.  Resolver kinds returned above; absolute spellings
+      # returned above.
+      path = path_canonical(kind, path)
+
       final_path = if Path === root
                      root[path.to_s]
                    else
@@ -1304,12 +1325,101 @@ module LLM
 
     # Fetch a required argument of a tool invocation.  Invalid input must
     # surface as the framework's parameter error, never an incidental
-    # KeyError from Hash#fetch.
-    def path_argument(args, argument)
+    # KeyError from Hash#fetch.  The optional +operation+ label names the
+    # calling operation in the diagnostic so a missing required "path" is
+    # attributable to the exact tool that needed it.
+    def path_argument(args, argument, operation = nil)
       args.fetch(argument.to_s) do
         raise ParameterException,
-          "Missing required argument #{argument.inspect} for path operation"
+          "Missing required argument #{argument.inspect} for path operation" +
+            (operation ? " #{operation}" : "")
       end
+    end
+
+    # ------------------------------------------------------------------
+    # Canonical virtual-path form (extension alias rule)
+    # ------------------------------------------------------------------
+
+    # The declared physical extension of a kind, normalized to a bare
+    # suffix (no leading dot), or nil when the kind declares no extension
+    # or owns its mapping through a custom "resolve" (a resolver kind has
+    # no engine-known extension mapping, so no alias rule applies).
+    def path_declared_extension(definition)
+      return nil if definition["resolve"]
+
+      extension = definition["extension"]
+      return nil if extension.nil?
+
+      extension = extension.to_s.sub(/\A\./, "")
+      extension.empty? ? nil : extension
+    end
+
+    # Canonical form of a RELATIVE virtual path within a kind.  For a kind
+    # that declares an extension, the canonical virtual name is
+    # extensionless: the physical file for P is P.<ext>.
+    #
+    #   P               (canonical)    -> P
+    #   P.<ext>         (single alias) -> P, the SAME resource and receipt
+    #                                    identity
+    #   P.<ext>.<ext>   (doubled)      -> rejected: it names no canonical
+    #                                    resource and historically created
+    #                                    a distinct malformed file
+    #
+    # Only the kind's DECLARED extension is ever considered: no arbitrary
+    # dots are stripped and no extension is inferred from the input.
+    # Absolute path spellings address exact physical targets and pass
+    # through unchanged.  This is the shared normalization boundary for
+    # every identity-dependent step downstream (authorization, conflict
+    # checks, result/doc_id identity, mutation), called before any of
+    # them run.
+    def path_canonical(kind, path)
+      value = path.to_s
+      return value if value.start_with?(File::SEPARATOR)
+
+      suffix = path_declared_extension(path_kind_definition(kind))
+      return value if suffix.nil?
+
+      dotted = ".#{suffix}"
+      return value unless value.end_with?(dotted)
+
+      if value.end_with?(dotted + dotted)
+        stripped = value.dup
+        stripped = stripped[0...-dotted.length] while stripped.end_with?(dotted)
+        raise ParameterException,
+              "Invalid path for kind #{kind}: #{value.inspect} repeats the " \
+              ".#{suffix} extension" +
+                (stripped.empty? ?
+                   " and reduces to the empty canonical path" :
+                   "; use the canonical virtual path #{stripped.inspect} " \
+                   "(the .#{suffix} extension is implicit in physical filenames)")
+      end
+
+      canonical = value[0...-dotted.length]
+      if canonical.empty?
+        raise ParameterException,
+              "Invalid path for kind #{kind}: #{value.inspect} reduces to the " \
+              "empty canonical path"
+      end
+      canonical
+    end
+
+    # Concise diagnostic when a canonical resource and a malformed legacy
+    # artifact (a double-suffixed physical file left behind by the old
+    # unguarded mapping) coexist.  The artifact is never selected,
+    # overwritten or removed by a canonical request; recovery is an
+    # explicit, authorized physical-file operation.  Returns nil when no
+    # artifact is present.
+    def path_legacy_artifact_note(kind, target)
+      suffix = path_declared_extension(path_kind_definition(kind))
+      return nil if suffix.nil?
+
+      malformed = "#{target}.#{suffix}"
+      return nil unless File.file?(malformed)
+
+      "A legacy malformed artifact exists at #{malformed}; it is outside " \
+        "the kind's canonical mapping and was not touched. Recover its " \
+        "content with an authorized physical-file operation (for example " \
+        "the Workspace file tools) if needed."
     end
 
     # ------------------------------------------------------------------
@@ -1430,18 +1540,22 @@ module LLM
         "locations" => definition["locations"],
         "default_location" => definition["default_location"],
         "sandbox" => definition["sandbox"],
-        "capabilities" => definition["capabilities"]
+        "capabilities" => definition["capabilities"],
+        # The declared physical extension, when the kind has one: agents
+        # need it to construct canonical virtual names (the extension is
+        # implicit in virtual paths).
+        "extension" => path_declared_extension(definition)
       }
     end
 
     def path_read(args)
       kind = path_argument(args, "kind")
-      path = path_reject_root_selector!("path_read", path_argument(args, "path"))
+      path = path_canonical(kind, path_reject_root_selector!("path_read", path_argument(args, "path", "path_read")))
       location = args["location"]
       target = resolve_path(kind, path, location)
       path_authorize!(kind, target, location, mode: :read)
 
-      {
+      result = {
         "doc_id" => path_doc_id(kind, path, args["version"]),
 
         "kind" => kind,
@@ -1449,12 +1563,15 @@ module LLM
         "location" => location || path_kind_definition(kind)["default_location"],
         "content" => path_read_text(target)
       }
+      note = path_legacy_artifact_note(kind, target)
+      result["legacy_artifact"] = note if note
+      result
     end
 
     def path_write(args)
       kind = path_argument(args, "kind")
-      path = path_reject_root_selector!("path_write", path_argument(args, "path"))
-      content = path_argument(args, "content")
+      path = path_canonical(kind, path_reject_root_selector!("path_write", path_argument(args, "path", "path_write")))
+      content = path_argument(args, "content", "path_write")
       raise ParameterException, "Context compactation tag detected in content (#{Chat::COMPACTATION_MESSAGE}); old tool calls are stale and may need to be re-derived." if content.include?(Chat::COMPACTATION_MESSAGE)
       location = args["location"]
 
@@ -1503,6 +1620,8 @@ module LLM
         "target_file" => target,
         "written" => path_exists?(target)
       }
+      note = path_legacy_artifact_note(kind, target)
+      canonical["legacy_artifact"] = note if note
       # Engine-authoritative canonical keys are never overridable; any
       # other payload key the :full handler returned is merged additively.
       payload.each_with_object(canonical) do |(key, value), result|
@@ -1520,8 +1639,8 @@ module LLM
     # type receive (content, args) with the patch text in args["patch"].
     def path_patch(args)
       kind = path_argument(args, "kind")
-      path = path_reject_root_selector!("path_patch", path_argument(args, "path"))
-      patch_text = path_argument(args, "patch")
+      path = path_canonical(kind, path_reject_root_selector!("path_patch", path_argument(args, "path", "path_patch")))
+      patch_text = path_argument(args, "patch", "path_patch")
       location = args["location"]
 
       raise ParameterException, "Context compactation tag detected in content (#{Chat::COMPACTATION_MESSAGE}); old tool calls are stale and may need to be re-derived." if patch_text.include?(Chat::COMPACTATION_MESSAGE)
@@ -1545,13 +1664,16 @@ module LLM
         end
       path_write_text(target, patched)
 
-      {
+      result = {
         "doc_id" => path_doc_id(kind, path, args["version"]),
         "kind" => kind,
         "path" => path,
         "changed" => original != patched,
         "content" => patched
       }
+      note = path_legacy_artifact_note(kind, target)
+      result["legacy_artifact"] = note if note
+      result
     end
 
     def path_list(args)
@@ -1562,6 +1684,10 @@ module LLM
       # ROOT itself; normalize it to the empty prefix so listing falls into
       # the root branch below instead of resolving a bogus file target.
       prefix = path_root_selector_normalize(args["path"])
+      # A non-root prefix follows the same canonical form as a path: a
+      # single trailing declared extension is stripped to the canonical
+      # prefix, a doubled one is rejected.
+      prefix = path_canonical(kind, prefix) unless prefix.empty?
       target = resolve_path(kind, prefix, location)
 
       path_authorize!(kind, target, location, mode: :read)
@@ -1582,18 +1708,55 @@ module LLM
       # absolute at registration), so go straight to Dir.glob on the pinned
       # String. Path#glob on an unlocated logical path would resolve through
       # Scout's map_order and could reach :user; Dir.glob never re-resolves.
-      base = prefix.empty? ? root : target.to_s
+      #
+      # The enumeration base is the kind root for an empty prefix; an
+      # absolute prefix spelling addresses its exact target.  A RELATIVE
+      # prefix addresses a virtual directory whose physical location is the
+      # prefix joined under the root - for extension kinds the extension is
+      # deliberately NOT appended, because a prefix names a subtree, not a
+      # file (the file-shaped resolved target above is not the base).
+      base = if prefix.empty?
+               root
+             elsif prefix.start_with?(File::SEPARATOR)
+               target.to_s
+             else
+               File.join(root, prefix)
+             end
+      # The base is exactly what gets enumerated, so it is what gets
+      # authorized: a relative prefix on an extension kind addresses a
+      # virtual directory that differs from the file-shaped resolved
+      # target, and the symlink/traversal containment check must cover
+      # what is actually listed, not a sibling file target.
+      path_authorize!(kind, base, location, mode: :read) unless base == target.to_s
       entries = Dir.glob(File.join(base, "**", "*"), File::FNM_DOTMATCH)
                      .reject { |entry| File.directory?(entry) }
       # Listing has always returned paths relative to the configured kind root,
       # even when the prefix supplied by the caller is absolute.
-      entries.map { |entry| entry.to_s.sub(%r{\A#{Regexp.escape(root)}/?}, "") }.sort
+      names = entries.map { |entry| entry.to_s.sub(%r{\A#{Regexp.escape(root)}/?}, "") }.sort
+      # Canonical emission for extension kinds: a physical P.<ext> file is
+      # listed under its canonical virtual name P, so every emitted name
+      # round-trips back to exactly the listed resource.  A double-suffixed
+      # legacy artifact (P.<ext>.<ext>) has NO canonical virtual name; it
+      # is surfaced verbatim (never silently hidden, never presented as
+      # canonical), and addressing it through the kind is rejected.  The
+      # same holds for physical files lacking the declared extension.
+      suffix = path_declared_extension(definition)
+      return names if suffix.nil?
+
+      dotted = ".#{suffix}"
+      names.map do |name|
+        if name.end_with?(dotted + dotted) || !name.end_with?(dotted)
+          name
+        else
+          name[0...-dotted.length]
+        end
+      end
     end
 
     def path_move(args)
       kind = path_argument(args, "kind")
-      source_path = path_reject_root_selector!("path_move", path_argument(args, "path"))
-      destination = path_argument(args, "destination")
+      source_path = path_canonical(kind, path_reject_root_selector!("path_move", path_argument(args, "path", "path_move")))
+      destination = path_canonical(kind, path_argument(args, "destination", "path_move"))
       location = args["location"]
 
       unless path_kind_capable?(kind, "move")
@@ -1607,8 +1770,8 @@ module LLM
 
     def path_rename(args)
       kind = path_argument(args, "kind")
-      source_path = path_reject_root_selector!("path_rename", path_argument(args, "path"))
-      name = path_argument(args, "name")
+      source_path = path_canonical(kind, path_reject_root_selector!("path_rename", path_argument(args, "path", "path_rename")))
+      name = path_canonical(kind, path_argument(args, "name", "path_rename"))
       location = args["location"]
 
       unless path_kind_capable?(kind, "rename")
@@ -1634,7 +1797,7 @@ module LLM
 
     def path_delete(args)
       kind = path_argument(args, "kind")
-      path = path_reject_root_selector!("path_delete", path_argument(args, "path"))
+      path = path_canonical(kind, path_reject_root_selector!("path_delete", path_argument(args, "path", "path_delete")))
       location = args["location"]
 
       unless path_kind_capable?(kind, "delete")
@@ -1673,7 +1836,7 @@ module LLM
       definition = path_kind_definition(kind)
 
       location = args["location"] || definition["default_location"]
-      path = path_reject_root_selector!("path_promote", path_argument(args, "path"))
+      path = path_canonical(kind, path_reject_root_selector!("path_promote", path_argument(args, "path", "path_promote")))
       target = resolve_path(kind, path, location)
       path_authorize!(kind, target, location, mode: :write)
       unless path_exists?(target)
@@ -1695,7 +1858,7 @@ module LLM
       end
 
       destination_location = destination_spec.fetch("location").to_s
-      destination_path = (destination_spec["path"] || path).to_s
+      destination_path = path_canonical(kind, (destination_spec["path"] || path).to_s)
       destination_target = resolve_path(kind, destination_path, destination_location)
       path_authorize!(kind, destination_target, destination_location, mode: :write)
 
@@ -1757,7 +1920,7 @@ module LLM
       raise ParameterException, "Path kind #{kind} has no #{operation} implementation" unless implementation
 
       location = args["location"] || definition["default_location"]
-      path = path_reject_root_selector!("path_#{operation}", path_argument(args, "path"))
+      path = path_canonical(kind, path_reject_root_selector!("path_#{operation}", path_argument(args, "path", "path_#{operation}")))
       target = resolve_path(kind, path, location)
       path_authorize!(kind, target, location, mode: :read)
 
