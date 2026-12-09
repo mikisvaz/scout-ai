@@ -44,60 +44,11 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
     }
    }
   }
-
-  interface_move
-  
-  sandbox
-
-  paths
-  paths.test
-
-  rake_tests
-  rake_tests2
-
-  testing_refactor
-
-  registration_validation
-
-  registration_templates
-
-  cortex
-
-  path_kind_fixes
-
-  path_kind_defects
-
-  path_edit
-
-  path_kind_loading
-  
-  compactation
-
-  compactation_new_version
-
-  clear_tools
-
-  provenance
-  provenance_update
-
-  compactation_all
-
-  named_conversations
-
-  pass_tests
-
-  intent
-  test=test{
-   task
-   clean
-   direct
-   ask
-   cortex
-   socialize
-   path
-   baking
+  test=test{ 
   }
-  
+
+  suite3
+
  }
  lib=lib {
   scout-ai.rb
@@ -151,15 +102,16 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
     backends=backends{
      default.rb
 
+     openwebui.rb
+     responses.rb
+     openai.rb
+
      anthropic.rb
      bedrock.rb
      glm.rb
      huggingface.rb
      ollama.rb
-     openai.rb
-     openwebui.rb
      relay.rb
-     responses.rb
      vllm.rb
     }
     agent.rb
