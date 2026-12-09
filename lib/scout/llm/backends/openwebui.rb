@@ -53,7 +53,7 @@ module LLM
         "sha256=#{Digest::SHA256.hexdigest(payload)}"
 
       headers = IndiferentHash.setup({ 'Authorization' => "Bearer #{key}", 'Content-Type' => 'application/json'})
-      Misc.insist([0.5, 2, 10, 60]) do
+      Misc.insist([0.5, 2, 10, 30, 60]) do
         response = case method.to_sym
                    when :post
                      request_options = {
