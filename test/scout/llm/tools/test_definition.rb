@@ -80,13 +80,13 @@ class TestLLMToolDefinition < Test::Unit::TestCase
     assert_equal({
       type: 'string',
       pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]*$',
-      description: 'Optional conversation or chat identifier; reuse it with the same agent to continue that conversation across several calls'
+      description: 'Conversation name, scoped to this caller and specialist. Omit to use the persistent default slot, not a fresh conversation. Use a new name for independent work; reuse a name to continue. Only one ask per conversation in a round: a collision rejects the delegation batch.'
     }, properties[:conversation])
     assert_equal({
       type: 'string',
       enum: INHERIT_ENUM,
       default: 'tools',
-      description: "Context copied only when starting the call or named conversation: 'none' uses only the specialist start_chat, 'tools' also copies caller task tooling, and 'conversation' copies the caller task conversation; 'clear_tools' copies the caller conversation too and, when continuing an existing conversation, drops earlier tool-call traces from the model context only (the stored chat keeps them)"
+      description: "At creation: 'none' uses the specialist start_chat without caller chat context; 'tools' (default) adds declarative tooling from the caller's whole current chat; 'conversation' adds caller context beyond its start_chat. 'clear_tools' seeds like 'conversation' if new. On continuation, only 'clear_tools' changes context: it omits earlier tool-call/output messages from the model view, not the saved chat. Other modes do not reseed or update tools."
     }, properties[:inherit])
 
     assert_equal [:agent, :prompt], definition[:function][:parameters][:required]
