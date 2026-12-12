@@ -70,8 +70,6 @@ module Chat
                  Chat.epoch_tool_compactation(prompt, **tool_compaction)
                when 'inbox'
                  Chat.inbox(prompt, save_file: save_file)
-               when 'declare_intent'
-                 Chat.declare_intent(prompt, tools)
                when 'none'
                  prompt
                else

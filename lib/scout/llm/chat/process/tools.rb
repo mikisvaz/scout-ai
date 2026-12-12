@@ -1,5 +1,6 @@
 require_relative '../../request_context'
 require_relative '../../sandbox'
+require_relative '../../tools/error'
 
 module Chat
 
@@ -114,7 +115,7 @@ module Chat
                       Log.warn "Error in job #{step.path}"
                       e = step.exception
                       if ENV['SCOUT_CHAT_JOB_EXCEPTION'] == 'true'
-                        {exception: e.message, stack: e.backtrace }.to_json
+                        LLM.tool_exception_content(e)
                       else
                         raise e
                       end

@@ -5,14 +5,14 @@ module Chat
     class Calibration
       attr_reader :last_observation
 
-      def initialize(base, options)
+      def initialize(base, supplied)
         @base = base
         # The preferred target is resolved from the initial safety floor.
         # Learning a larger uncertainty margin tightens the safe ceiling, not
         # the configured preference itself. policy clamps operating to fit.
-        @options = options.merge(input_target: base[:input_target])
+        @supplied = supplied.merge(input_target: base[:input_target])
         @window = base[:calibration_window]
-        @explicit_overhead = options[:request_overhead_tokens] || ToolCompaction.setting(:tool_request_overhead_tokens, nil)
+        @explicit_overhead = supplied[:request_overhead_tokens]
         @recent = []
         @seen = {}
         @valid = 0
@@ -135,8 +135,14 @@ module Chat
         # The configured margin is a floor, not the soft operating target.
         # Only the remaining positive residual increases it.
         margin = [@base[:safety], values.max - overhead - bias].max
-        ContextProjection.policy(**@options.merge(request_overhead_tokens: overhead,
-                                                 safety_margin: margin, estimate_bias: bias))
+        # A single-entry cache is sufficient for consecutive identical
+        # corrections. It is local to this reconstruction, not the process.
+        key = [overhead, margin, bias]
+        return @adjustment.last if @adjustment && @adjustment.first == key
+        adjusted = ContextProjection.compute_policy(@supplied.merge(request_overhead_tokens: overhead,
+                                                                    safety_margin: margin, estimate_bias: bias))
+        @adjustment = [key, adjusted]
+        adjusted
       end
 
       # Observe at the request boundary before appending the response. Apply

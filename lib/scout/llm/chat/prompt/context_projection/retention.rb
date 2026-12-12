@@ -180,14 +180,14 @@ module Chat
             m = round.raw[finish]
             key = m.key?(:content) ? :content : 'content'
             replacement = m.merge(key => result.slice('id','call_id','tool_use_id','name').merge('content' => rec[:content]).to_json)
-            if p.size([replacement]) < p.size([m])
+            if p.message_size(replacement) < round.raw_cost(finish)
               edits[finish] = replacement
               counts[:embedded_receipts] += 1
               counts[:receipt_est] += p.size([rec])
             else
               counts[:exact] += 1
             end
-          elsif p.size([round.raw[start], round.raw[finish]]) - p.size([rec]) >= 8
+          elsif round.raw_cost(start) + round.raw_cost(finish) - p.message_size(rec) >= 8
             edits[start] = nil
             edits[finish] = rec
             counts[:receipts] += 1

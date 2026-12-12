@@ -1,6 +1,7 @@
 require File.expand_path(__FILE__).sub(%r(/test/.*), '/test/test_helper.rb')
 require File.expand_path(__FILE__).sub(%r(.*/test/), '').sub(/test_(.*)\.rb/,'\1')
 require 'scout/llm/backends/anthropic'
+require 'scout/llm/backends/openai'
 
 class TestPrompt < Test::Unit::TestCase
 
@@ -839,5 +840,92 @@ class TestPrompt < Test::Unit::TestCase
     call = Chat.print(result)
     assert call.include?('check whether the caller needs an umbrella'),
            'the recorded tool call keeps the model original arguments'
+  end
+
+  def test_declare_intent_symbol_dispatch
+    tools = intent_tool_entries
+    Chat.prepare_prompt(base_messages, [:declare_intent], {}, tools: tools)
+    assert_equal %w(intent path), tools['workflow_task'][1][:parameters][:required].map(&:to_s).sort
+  end
+
+  def test_openai_intent_wire_and_record_across_chained_calls
+    definition = {'name' => 'get_current_temperature', 'description' => 'Weather',
+                  'parameters' => {'type' => 'object',
+                                   'properties' => {'location' => {'type' => 'string'},
+                                                    'unit' => {'type' => 'string'}},
+                                   'required' => ['location', 'unit']}}
+    response = JSON.parse(TestFixtures.fixture('backends/openai_chat_tool_call').to_json)
+    function = response.dig('choices', 0, 'message', 'tool_calls', 0, 'function')
+    function['arguments'] = JSON.parse(function['arguments']).merge('intent' => 'check temperature').to_json
+    client = FakeOpenAIChatClient.new(response, TestFixtures.fixture('backends/openai_chat'))
+    dispatched = []
+    result = LLM::OpenAI.ask 'user: check the weather', tools: [definition],
+                              client: client, persist: false, return_messages: true,
+                              prompt_strategies: [:declare_intent] do |_name, args|
+      dispatched << args
+      '15 degrees'
+    end
+
+    assert_equal 2, client.calls.length
+    client.calls.each do |request|
+      schema = request[:tools].first[:function][:parameters]
+      assert schema[:properties].keys.map(&:to_s).include?('intent')
+      assert schema[:required].map(&:to_s).include?('intent')
+    end
+    assert_equal 1, dispatched.length
+    assert_equal 'London', dispatched.first[:location]
+    refute dispatched.first.keys.map(&:to_s).include?('intent')
+    assert_includes Chat.print(result), 'check temperature'
+    refute definition['parameters']['properties'].keys.map(&:to_s).include?('intent')
+  end
+
+  def test_generic_annotations_are_logged_and_stripped_before_dispatch
+    definition = LLM.tool_definition('probe', 'Probe', {
+      path: {type: 'string'}, intent: {type: 'string'}
+    }, envelope: false)
+    dispatched = []
+    handler = proc { |_name, args| dispatched << args; 'done' }
+    tools = {'probe' => [handler, definition]}
+    annotations = {'probe' => %w[purpose confidence notes optional_note absent]}
+    original_arguments = {
+      'path' => '/example', 'intent' => 'genuine execution parameter',
+      'purpose' => 'inspect the result', 'confidence' => false,
+      'notes' => "first\nsecond", 'optional_note' => nil
+    }
+    calls = [{'id' => 'annotation-probe', 'function' => {
+      'name' => 'probe', 'arguments' => original_arguments.to_json
+    }}]
+    high_logs, medium_logs = [], []
+    old_high, old_medium = Log.method(:high), Log.method(:medium)
+    Log.define_singleton_method(:high) { |s| high_logs << s.to_s }
+    Log.define_singleton_method(:medium) { |s| medium_logs << s.to_s }
+
+    LLM.process_calls(tools, calls, annotations: annotations)
+
+    assert_equal 1, dispatched.size
+    assert_equal %w[intent path], dispatched.first.keys.map(&:to_s).sort
+    assert_equal 'genuine execution parameter', dispatched.first[:intent]
+    assert_equal original_arguments, JSON.parse(calls.first['function']['arguments'])
+    calling = high_logs.find { |s| s.start_with?('Calling probe (') }
+    assert_not_nil calling
+    assert_includes calling, 'purpose="inspect the result"'
+    assert_includes calling, 'confidence=false'
+    assert_includes calling, 'notes="first\nsecond"'
+    assert_includes calling, 'optional_note=null'
+    assert_not_include calling, "\n"
+    assert medium_logs.any? { |s| s.include?('Tool annotations not supplied: probe annotation-probe: absent') }
+
+    # No projected schema additions: preserve the normal call log and args.
+    high_logs.clear
+    medium_logs.clear
+    plain = [{'id' => 'plain-probe', 'name' => 'probe',
+              'arguments' => {'path' => '/example', 'intent' => 'real'}}]
+    LLM.process_calls(tools, plain)
+    assert_equal 'real', dispatched.last[:intent]
+    assert_not_include high_logs.find { |s| s.start_with?('Calling probe (') }, 'annotations:'
+    assert medium_logs.none? { |s| s.include?('Tool annotations not supplied:') }
+  ensure
+    Log.define_singleton_method(:high, old_high) if old_high
+    Log.define_singleton_method(:medium, old_medium) if old_medium
   end
 end

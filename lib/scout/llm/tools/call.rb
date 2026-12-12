@@ -1,4 +1,5 @@
 require_relative '../request_context'
+require_relative 'error'
 # LLM::Agent is referenced below in content dispatch, but the require chain
 # chat -> tools -> tools/call does not pull in scout/llm/agent (agent.rb
 # requires ask.rb, which requires chat.rb, so loading agent from chat would
@@ -72,12 +73,18 @@ module LLM
 
       function_arguments = IndiferentHash.setup function_arguments
 
+      call_annotations = {}
       if annotations
-        removed = annotations[function_name]
-        if removed && removed.any?
-          # except returns a plain Hash: re-extend so handlers keep seeing
-          # the indifferent arguments the pipeline always dispatched.
-          function_arguments = IndiferentHash.setup(function_arguments.except(*removed.map(&:to_sym)))
+        names = Array(annotations[function_name]).map(&:to_s)
+        unless names.empty?
+          # Separate strategy-added properties without modifying the recorded
+          # call. Compare key spellings, independently of symbol/string style.
+          projected, arguments = function_arguments.partition { |key, _| names.include?(key.to_s) }
+          call_annotations = projected.to_h
+          function_arguments = IndiferentHash.setup(arguments.to_h)
+
+          missing = names - call_annotations.keys.map(&:to_s)
+          Log.medium "Tool annotations not supplied: #{function_name} #{tool_call_id}: #{missing.join(', ')}" unless missing.empty?
         end
       end
 
@@ -88,7 +95,14 @@ module LLM
       defaults = definition[:parameters][:defaults] if definition && definition[:parameters]
       function_arguments = function_arguments.merge(defaults) if defaults
 
-      Log.high "Calling #{function_name} (#{Log.fingerprint function_arguments}): "
+      # Log each supplied annotation, regardless of which strategy added it.
+      # JSON escapes line breaks; bound each value rather than the whole map
+      # so one long annotation cannot hide the remaining annotations.
+      annotation_log = call_annotations.map do |name, value|
+        "#{name}=#{Log.truncate_string(JSON.generate(value), 512)}"
+      end
+      suffix = annotation_log.empty? ? '' : "annotations: #{annotation_log.join(', ')}"
+      Log.high "Calling #{function_name} (#{Log.fingerprint function_arguments}): #{suffix}"
       function_response = case obj
                           when Proc
                             obj.call function_name, function_arguments
@@ -135,7 +149,7 @@ module LLM
                     begin
                       function_response.to_s
                     rescue
-                      {exception: e.message, stack: e.backtrace }.to_json
+                      LLM.tool_exception_content(e)
                     end
                   end
                 end
@@ -288,7 +302,6 @@ module LLM
 
     tool_call_content.each_with_index.collect do |(function_name,function_arguments,tool_call_id,tool_call,content), call_position|
       error = false
-      stack = nil
       meta = []
       if Step === content
         step = content
@@ -302,15 +315,14 @@ module LLM
                     elsif Hash === content.exception
                       content = content.exception
                     else
-                      content = {exception: content.exception.message, exception_line: content.exception.backtrace&.first}.to_json
+                      content = LLM.tool_exception_content(content.exception)
                     end
         else
           begin
             content = content.run
           rescue Exception
             error = :error
-            stack = $!.backtrace
-            content = {exception: $!.message, exception_line: $!.backtrace&.first}.to_json
+            content = LLM.tool_exception_content($!)
           end
         end
       elsif LLM::Agent === content
@@ -331,8 +343,7 @@ module LLM
         content = content.answer
       elsif Exception === content
         error = :error
-        stack = content.backtrace
-        content = {exception: content.message, exception_line: content.backtrace&.first}.to_json
+        content = LLM.tool_exception_content(content)
       else
         step = nil
       end
@@ -366,20 +377,18 @@ module LLM
           exception_msg = "Function #{function_name} #{tool_call_id} (#{Log.fingerprint function_arguments}) was executed successfully, but it returned #{content.length} characters, which is more than the maximum of #{max_content_length}. To protect the model context window this result was not returned. Here is a fingerprint of the content #{Log.fingerprint(content)}."
           exception_msg += " The results was persisted at '#{step.path}'." if step
           Log.high exception_msg
-          content = {exception: exception_msg, stack: caller}.to_json
+          content = {exception: exception_msg}.to_json
           error = :truncated
         end
 
         Log.high "Called #{function_name} #{tool_call_id} (#{Log.fingerprint function_arguments}): " + Log.fingerprint(content)
       rescue ScoutException => e
         error = :scout
-        stack = e.backtrace
-        content = {exception: e.message, exception_line: e.backtrace&.first}.to_json
+        content = LLM.tool_exception_content(e)
       rescue => e
         Log.exception e
         error = :harness
-        stack = e.backtrace
-        content = {exception: e.message, exception_line: e.backtrace&.first}.to_json
+        content = LLM.tool_exception_content(e)
       end
 
       response_message = {
@@ -389,7 +398,6 @@ module LLM
       }
 
       response_message[:error] = error if error
-      response_message[:stack] = stack if stack
       meta = [meta] if Hash === meta
       response_message[:meta] = meta if meta && meta.any?
 

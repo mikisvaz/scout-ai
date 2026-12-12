@@ -575,11 +575,14 @@ module LLM
         # sources (the MCP server cache, the agent's tool registry) keep
         # their canonical schema.
         effective_tools = Chat.local_tool_definitions(tools)
-        prompt = Chat.prepare_prompt(projection, prompt_strategies, options, tools: effective_tools, save_file: save_file)
+        resolved_strategies = prompt_strategies.nil? ? Chat.prompt_strategy_list(options) : prompt_strategies
+        prompt = Chat.prepare_prompt(projection, resolved_strategies, options, tools: effective_tools, save_file: save_file)
         # Behavioural annotations are the properties the strategies added
         # to the projected definitions; dispatch strips them from the
         # model's arguments before execution.
         annotations = Chat.tool_annotations(tools, effective_tools)
+        Log.medium pre_message + "Prompt strategies: #{resolved_strategies.inspect}; " \
+                                 "tool annotations: #{annotations.values.flatten.tally.inspect} (#{annotations.size}/#{effective_tools.size} tools)"
         # Execution keeps the canonical schemas: strategies project the
         # model-facing representation, not the execution contract.
         # Strategy-invented tools (projection only) use their projected

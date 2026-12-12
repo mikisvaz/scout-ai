@@ -41,8 +41,9 @@ module Chat
   CONVENTIONAL_TOOL_TYPES = %w(function custom)
   COMPOSITION_KEYS = %i[$ref oneOf anyOf allOf]
 
-  def self.declare_intent(prompt, tools = nil)
-    tools ||= {}
+  # Preserve older direct callers; prompt strategies opt in via tools:.
+  def self.declare_intent(prompt, legacy_tools = nil, tools: nil)
+    tools ||= legacy_tools || {}
     tools.each_value do |entry|
       definition = Array === entry ? entry[1] : entry
       next unless Hash === definition

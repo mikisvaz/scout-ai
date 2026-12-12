@@ -74,9 +74,14 @@ scout-ai=$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.
      prompt.rb
      prompt=prompt{
       context_projection.rb
-      context_projection_calibration.rb
-      context_projection_diagnostics.rb
-      context_projection_retention.rb
+      context_projection=context_projection{
+       calibration.rb
+       diagnostics.rb
+       policy.rb
+       retention.rb
+       retirement.rb
+      }
+      declare_intent.rb
       epoch_tool_compactation.rb
       inbox.rb
       shorten_tools.rb

@@ -8,7 +8,7 @@ class TestContextProjectionDefaults < Test::Unit::TestCase
   # change to Scout::Config itself is under test here.
   ENV_KEYS = %w[TOOL_CONTEXT_TOKENS TOOL_INPUT_TARGET TOOL_OUTPUT_RESERVE
                 TOOL_REQUEST_OVERHEAD_TOKENS TOOL_REASONING_TOKENS
-                TOOL_COMPACTION_MAX_CHARS TOOL_PROJECTION_EPOCH_ROUNDS
+                TOOL_COMPACTION_MAX_CHARS TOOL_COMPACTION_TRACE TOOL_PROJECTION_EPOCH_ROUNDS
                 TOOL_PROJECTION_CALIBRATION_WINDOW TOOL_PROJECTION_RECEIPT_MODE
                 TOOL_PROJECTION_RECEIPT_BYTES TOOL_PROJECTION_RECEIPT_RETIREMENT
                 TOOL_PROJECTION_RECEIPT_HIGH_RATIO TOOL_PROJECTION_RECEIPT_LOW_RATIO].freeze
@@ -134,5 +134,47 @@ class TestContextProjectionDefaults < Test::Unit::TestCase
     assert_operator planner.receipt_retirement_summary[:retired_count], :>, 0
     assert_equal P.size(planner.finish), planner.total
     assert_equal 1, planner.finish.count { |m| m == P::ReceiptRetirement::ARCHIVE_NOTICE }
+  end
+
+  def test_trace_can_be_disabled
+    assert_equal true, P.policy[:trace]
+    assert_equal false, P.policy(trace: false)[:trace]
+    ENV['TOOL_COMPACTION_TRACE'] = 'false'
+    assert_equal false, P.policy[:trace]
+    assert_equal true, P.policy(trace: true)[:trace]
+  end
+
+  def test_reconstruction_resolves_configuration_once
+    counts = Hash.new(0)
+    Chat::ToolCompaction.define_singleton_method(:setting) do |key, fallback|
+      counts[key] += 1
+      ENV.fetch(key.to_s.upcase, fallback)
+    end
+    rows = [{role: :user, content: 'investigate'}]
+    5.times do |i|
+      rows << {role: :meta, content: "pt=20000 ct=10 inference_id=test-#{i} model=glm"}
+      rows << {role: :assistant, content: "observation #{i}"}
+    end
+    result = P.reconstruct(rows)
+    assert_equal 5, result[:calibration].summary(result[:planner].events.size)[:observations]
+    P::CONFIG_PARAMETERS.values.each { |key| assert_equal 1, counts[key], key.to_s }
+  end
+
+  def test_round_cost_cache_matches_raw_accounting
+    rows = [{role: :function_call, content: {id: 'probe', name: 'generic', arguments: {}}.to_json},
+            {role: :function_call_output, content: {id: 'probe', content: 'x'*5600}.to_json}]
+    round = P.rounds(rows).first
+    assert_equal P.size(round.raw), round.cost
+    round.raw.each_with_index do |message, i|
+      assert_equal P.size([message]), round.raw_cost(i)
+    end
+  end
+
+  def test_gemspec_includes_projection_runtime
+    root = File.expand_path(__FILE__).sub(%r{/test/.*}, '')
+    spec = Gem::Specification.load(File.join(root, 'scout-ai.gemspec'))
+    paths = Dir.glob('lib/scout/llm/chat/prompt/context_projection/**/*.rb', base: root)
+    paths += %w[lib/scout/llm/chat/prompt/context_projection.rb lib/scout/llm/chat/prompt/declare_intent.rb]
+    assert_equal [], paths - spec.files
   end
 end

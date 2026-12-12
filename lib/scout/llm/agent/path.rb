@@ -954,9 +954,7 @@ module LLM
             public_send(implementation, arguments)
           end
         rescue ScoutException => e
-          error = :scout
-          stack = e.backtrace
-          content = {exception: e.message, exception_line: e.backtrace&.first}.to_json
+          {exception: e.message, exception_line: e.backtrace&.first}.to_json
         end
       }
 
