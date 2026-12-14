@@ -26,8 +26,18 @@ module Chat
 
     def message_size(m)
       return 0 if role(m) == 'meta'
-      # The normalized Scout envelope is already JSON. Avoid escaping it a second time.
+      # Budget the model-facing tool response, not the canonical Scout envelope.
+      # Delegation receipts can contain an entire child chat's inference metadata.
+      # Keep that metadata in the canonical message for accounting and provenance.
       value = field(m, :content)
+      if role(m) == 'function_call_output'
+        output = object(value)
+        if output && output.key?('content') && (output['name'] || identity(output))
+          # Only interpret the outer protocol envelope. The returned body is
+          # opaque, even if it is JSON containing its own metadata fields.
+          value = output.slice('name', 'content').merge('tool_call_id' => identity(output))
+        end
+      end
       extra = m.except(:content, 'content', *TAGS)
       replay = field(m, :_reasoning)
       bytes = (value.is_a?(String) ? value.bytesize : value.to_json.bytesize) + extra.to_json.bytesize
