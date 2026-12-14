@@ -1,7 +1,7 @@
-require 'minitest/autorun'
-require_relative '../../../../../lib/scout/llm/chat/prompt/context_projection'
+require File.expand_path(__FILE__).sub(%r(/test/.*), '/test/test_helper.rb')
+require 'scout/llm/chat/prompt/context_projection'
 
-class TestContextProjectionToolOutputCost < Minitest::Test
+class TestContextProjectionToolOutputCost < Test::Unit::TestCase
   P = Chat::ContextProjection
 
   def output(body, **fields)

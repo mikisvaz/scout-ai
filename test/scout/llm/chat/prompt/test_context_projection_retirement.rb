@@ -192,7 +192,8 @@ class TestContextProjectionRetirement < Test::Unit::TestCase
       [completed, planner]
     end
     assert_operator outcomes.first.first, :<, 600
-    assert_raise(ArgumentError) { outcomes.first.last.finish }
+    saturated = outcomes.first.last
+    assert_equal saturated.total, P.size(saturated.finish)
     assert_equal 600, outcomes.last.first
     planner = outcomes.last.last
     assert_equal P.size(planner.finish), planner.total
@@ -205,11 +206,18 @@ class TestContextProjectionRetirement < Test::Unit::TestCase
 
   def test_failure_logs_pressure_without_relaxing_capacity
     logs = []
+    warnings = []
     old = Log.method(:medium)
+    old_warn = Log.method(:warn)
     Log.define_singleton_method(:medium) { |s| logs << s.to_s }
-    planner = P::Planner.new(P.policy(**OPTIONS))
-    planner.append(P.rounds([{role: :user, content: 'x'*100_000}]).first)
-    assert_raise(ArgumentError) { planner.finish }
+    Log.define_singleton_method(:warn) { |s| warnings << s.to_s }
+    policy = P.policy(**OPTIONS)
+    planner = P::Planner.new(policy)
+    rows = [{role: :user, content: 'x'*100_000}]
+    planner.append(P.rounds(rows).first)
+    assert_operator planner.total, :>, policy[:capacity]
+    assert_equal rows, planner.finish
+    assert(warnings.any? { |s| s.include?('Context projection needs') })
     failure = logs.find { |line| line.include?('Context projection capacity_failure: ') }
     assert_not_nil failure
     data = JSON.parse(failure.split('Context projection capacity_failure: ', 2).last)
@@ -218,5 +226,6 @@ class TestContextProjectionRetirement < Test::Unit::TestCase
     assert_not_nil data['last_pressure']
   ensure
     Log.define_singleton_method(:medium, old) if old
+    Log.define_singleton_method(:warn, old_warn) if old_warn
   end
 end

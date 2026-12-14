@@ -3,7 +3,7 @@ module Chat
     # The only observations are ordinary inference meta records in this input.
     # No resolved tool registry, process-local learning or provider callbacks.
     class Calibration
-      attr_reader :last_observation
+      attr_reader :last_observation, :current_rejection
 
       def initialize(base, supplied)
         @base = base
@@ -16,6 +16,8 @@ module Chat
         @recent = []
         @seen = {}
         @valid = 0
+        @rejected_adjustments = 0
+        @last_rejected_adjustment = @current_rejection = nil
         @skipped = Hash.new(0)
         @model = nil
       end
@@ -59,6 +61,9 @@ module Chat
         used = selected(generation)
         {mode: @window.zero? ? 'fixed' : 'retrospective', window: @window,
          observations: @valid, skipped: @skipped.dup, generation: generation,
+         rejected_adjustments: @rejected_adjustments,
+         last_rejected_adjustment: @last_rejected_adjustment,
+         adjustment_pending: !@current_rejection.nil?,
          selected_generations: used.map { |sample| sample[:generation] },
          selected_inference_ids: used.map { |sample| sample[:inference_id] },
          selected_residuals: used.map { |sample| sample[:residual] },
@@ -139,8 +144,8 @@ module Chat
         # corrections. It is local to this reconstruction, not the process.
         key = [overhead, margin, bias]
         return @adjustment.last if @adjustment && @adjustment.first == key
-        adjusted = ContextProjection.compute_policy(@supplied.merge(request_overhead_tokens: overhead,
-                                                                    safety_margin: margin, estimate_bias: bias))
+        adjusted = ContextProjection.compute_calibrated_policy(@supplied.merge(request_overhead_tokens: overhead,
+                                                                               safety_margin: margin, estimate_bias: bias))
         @adjustment = [key, adjusted]
         adjusted
       end
@@ -155,8 +160,28 @@ module Chat
           planner.recheck_capacity if direct && previous_request
           observation = observe(meta, foreign, planner, p)
           if observation
-            p = adjusted(planner.events.size)
-            planner.update_policy(p)
+            generation = planner.events.size
+            candidate = adjusted(generation)
+            observation[:adjustment_accepted] = !candidate.nil?
+            if candidate
+              p = candidate
+              planner.update_policy(p)
+              @current_rejection = nil
+            else
+              # Keep the observation for diagnosis and normal rolling-window
+              # expiry. Never install an invalid policy, even on a cache hit.
+              overhead, margin, bias = @adjustment.first
+              used = selected(generation)
+              @rejected_adjustments += 1
+              @current_rejection = @last_rejected_adjustment = {
+                inference_id: observation[:inference_id], generation: generation,
+                reason: 'infeasible_capacity',
+                selected_inference_ids: used.map { |sample| sample[:inference_id] },
+                selected_residuals: used.map { |sample| sample[:residual] },
+                proposed: {overhead: overhead, safety: margin, bias: bias},
+                retained: p.slice(:capacity, :context, :input_target, :reserve, :overhead, :safety, :bias)
+              }
+            end
           end
           previous_request ||= direct
         end

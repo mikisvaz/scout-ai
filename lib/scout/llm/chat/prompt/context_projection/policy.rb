@@ -84,6 +84,16 @@ module Chat
     # Derive defaults in dependency order, preserving the original anchors,
     # operating target, physical guard and retirement policy.
     def compute_policy(supplied)
+      calculate_policy(supplied, calibrated: false)
+    end
+
+    # Only for adjustments to an already validated configuration. An
+    # infeasible learned correction is not a configuration error.
+    def compute_calibrated_policy(supplied)
+      calculate_policy(supplied, calibrated: true)
+    end
+
+    def calculate_policy(supplied, calibrated:)
       window = Integer(supplied.fetch(:context_tokens, 130_000))
       raise ArgumentError, 'context_tokens must be positive' unless window.positive?
       rounds, share = interpolate(RETENTION_ANCHORS, window)
@@ -119,11 +129,22 @@ module Chat
       preferred = Integer(supplied.fetch(:input_target, epoch.positive? ? (ceiling * 85 / 100) : window))
       raise ArgumentError, 'input_target must be positive' unless preferred.positive?
       capacity = (epoch.positive? ? ceiling : [preferred, window - reserve].min - safety) - overhead - bias
-      operating = [[preferred, ceiling].min - overhead - bias, capacity].min.clamp(0, [capacity, 0].max)
-      raise ArgumentError, 'invalid capacity or reserves' unless capacity.positive? && [reserve, overhead, safety].min >= 0
+      raise ArgumentError, 'invalid capacity or reserves' unless [reserve, overhead, safety].min >= 0
+      # Do not manufacture a positive capacity by clipping an impossible
+      # correction. Keep the last valid policy at the calibration boundary.
+      return nil if calibrated && (capacity <= 0 || ceiling <= 0)
+      raise ArgumentError, 'invalid capacity or reserves' unless capacity.positive?
+      operating = [[preferred, ceiling].min - overhead - bias, capacity].min.clamp(0, capacity)
       rounds = Integer(supplied.fetch(:recent_rounds, rounds.round))
       suffix = Integer(supplied.fetch(:recent_tokens, (capacity * share).ceil))
       reasoning = Integer(supplied.fetch(:reasoning_tokens, capacity / 5))
+      # Explicit allocations were checked against the initial policy. Treat
+      # them as upper bounds for a smaller learned history capacity, and
+      # restore them automatically if the capacity grows again.
+      if calibrated
+        suffix = [suffix, capacity].min
+        reasoning = [reasoning, capacity].min
+      end
       chars = Integer(supplied.fetch(:max_chars, (window / 100).clamp(256, 1200)))
       raise ArgumentError, 'invalid working set or receipt size' unless rounds >= 1 && (0..capacity).cover?(suffix) &&
         (0..capacity).cover?(reasoning) && chars >= 64

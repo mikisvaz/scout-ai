@@ -579,8 +579,8 @@ module Chat
 
       def finish
         if @total > @p[:capacity]
-          # Failure must be diagnosable even though project cannot emit its
-          # ordinary plan. Never let diagnostics mask the original exception.
+          # Report the unmet budget separately from the ordinary best-effort
+          # plan. Diagnostics must never prevent returning the projection.
           if Diagnostics.enabled?
             begin
               Diagnostics.emit('capacity_failure', {
@@ -631,6 +631,11 @@ module Chat
       return messages if options[:initial_size].to_s == '0'
       replay = reconstruct(messages, **options)
       planner, p, groups, calibration = replay.values_at(:planner, :policy, :groups, :calibration)
+      # Log only the active rejected adjustment, not every historical rejection
+      # encountered while reconstructing the canonical transcript.
+      if rejection = calibration.current_rejection
+        Log.warn("Context projection calibration adjustment rejected; retaining last valid policy: #{JSON.generate(rejection)}")
+      end
       view = Chat.setup(planner.finish)
       residuals = calibration.selected(planner.events.size).map { |sample| sample[:residual] }
       if Diagnostics.enabled?
