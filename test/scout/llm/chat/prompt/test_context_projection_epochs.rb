@@ -79,7 +79,51 @@ class TestContextProjectionEpochs < Test::Unit::TestCase
     assert_operator settlements.size, :>=, 4
     assert(settlements.none? { |e| e[:emergency] }, settlements.inspect)
     assert(settlements.each_cons(2).all? { |a,b| b[:inference_rounds] - a[:inference_rounds] >= 20 }, settlements.inspect)
-    assert(settlements.all? { |e| e[:recovery_shortfall] == 0 }, settlements.inspect)
+    # The recovery target is an optimization objective, not a strict invariant:
+    # an ordinary settlement may legitimately fall short when the protected
+    # recent working-set boundary prevents further recovery. The shortfall
+    # must be accounted accurately, the recent working set must not be relaxed
+    # to chase the target and the result must respect capacity.
+    assert(settlements.all? { |e| e[:recovery_shortfall] == [e[:after] - e[:target], 0].max }, settlements.inspect)
+    assert(settlements.none? { |e| e[:recent_relaxed] }, settlements.inspect)
+    assert(settlements.all? { |e| e[:headroom_after] >= 0 }, settlements.inspect)
+  end
+
+  # An emergency settlement that cannot reach its recovery targets inside the
+  # recent working-set boundary, but whose partial recovery already fits the
+  # physical guard, must not cross the recent boundary.
+  def test_acceptable_partial_recovery_does_not_relax_recent_working_set
+    controlled = lambda do |capacity|
+      P.policy(context_tokens: 70_000, receipt_mode: 'legacy', receipt_retirement: false).merge(
+        capacity: capacity, trigger: (capacity * 0.95).floor,
+        recover: (capacity * 0.65).floor, emergency_recover: (capacity * 0.80).floor,
+        hard: (capacity * 0.98).floor, gain: (capacity * 0.20).ceil,
+        recent_rounds: 2, recent_tokens: 0, reasoning: capacity, chars: 128, trace: false,
+        epoch_rounds: 20)
+    end
+
+    groups = (1..4).map { |i| P.rounds(packet(i, chars: 3000)).first }
+    total = groups.sum(&:cost)
+    capacity = (total * 0.5).floor
+
+    planner = P::Planner.new(controlled.call(1_000_000))
+    groups[0...-1].each { |r| planner.append(r) }
+    planner.update_policy(controlled.call(capacity))
+    planner.append(groups.last)
+
+    settle = planner.events.find { |e| e[:kind] == 'settle' }
+    assert settle, 'expected a settlement'
+    assert settle[:emergency]
+    # The recovery is partial: the target was not reached...
+    assert_operator settle[:recovery_shortfall], :>, 0
+    # ...but acceptable: the recovered history fits the physical guard...
+    assert_operator settle[:after], :<=, capacity
+    # ...so the recent working-set boundary was never crossed to chase it.
+    assert_equal false, settle[:recent_relaxed]
+    assert_operator planner.total, :<=, capacity
+    # The protected recent round keeps its raw shape in the view even though
+    # the emergency settle would have reclaimed more by settling it.
+    assert_equal groups[2].raw, planner.finish[3..4]
   end
 
   def test_early_emergency_recovery_resets_epoch_clock

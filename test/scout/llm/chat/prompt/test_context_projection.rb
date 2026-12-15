@@ -46,7 +46,16 @@ class TestContextProjection < Test::Unit::TestCase
     assert_equal [4], P.rounds(raw).map { |r| r.raw.size }
     view = project((3..44).flat_map { |i| pair(i) } + raw)
     assert_equal raw, view.last(4)
-    assert_raise(ArgumentError) { project(raw, context_tokens: 1024) }
+    warnings = []
+    old = Log.method(:warn)
+    Log.define_singleton_method(:warn) { |s| warnings << s.to_s }
+    begin
+      overflow = project(raw, context_tokens: 1024)
+      assert_equal raw, overflow
+      assert(warnings.any? { |s| s.include?('Context projection needs') })
+    ensure
+      Log.define_singleton_method(:warn, old) if old
+    end
   end
 
   def test_reasoning_is_separate_from_visible_text

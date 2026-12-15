@@ -131,7 +131,16 @@ class TestContextProjectionSettlement < Test::Unit::TestCase
     planner = append_under_pressure(groups, 5000)
     assert_equal [], planner.events
     assert_equal groups.last.raw, groups.last.view
-    assert_raise(ArgumentError) { planner.finish }
+    warnings = []
+    old = Log.method(:warn)
+    Log.define_singleton_method(:warn) { |s| warnings << s.to_s }
+    begin
+      rows = planner.finish
+      assert_equal groups.first.raw, rows
+      assert(warnings.any? { |s| s.include?('Context projection needs') })
+    ensure
+      Log.define_singleton_method(:warn, old) if old
+    end
   end
 
   def test_reconstructed_epochs_are_stable_as_history_grows_and_policy_changes
