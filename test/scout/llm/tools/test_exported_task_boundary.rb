@@ -305,7 +305,7 @@ class TestLLMExportedTaskBoundary < Test::Unit::TestCase
     assert_nil properties[:text][:default]
     # Whole-task tool line: no name=value tokens -> no replay side-channel.
     assert_nil definition[:parameters][:defaults]
-    assert_equal [:state_file, :text, :select, :return_path, :refresh], properties.keys
+    assert_equal [:state_file, :text, :select, :save_as, :return_path, :refresh], properties.keys
   end
 
   def test_omitted_optional_materializes_to_declared_task_default

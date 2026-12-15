@@ -87,17 +87,32 @@ When the model calls a workflow tool:
 3. The result is converted to text and returned as a tool output message.
 4. The model sees the result and continues.
 
-Three call parameters are not part of the task schema but steer how the job
-is produced (they are consumed by the dispatch, never forwarded as inputs):
+Workflow calls have execution and result-handling options, separate from
+scientific task inputs:
 
-- `jobname` — pins the job name instead of the content-derived default, so a
-  specific job can be re-invoked by name.
-- `return_path` — runs the job in the background and answers the model with
-  the job *path* on disk (also whitelisted for the chat read access) rather
-  than waiting for the result.
+- `jobname` — pins the job name instead of the content-derived default.
+- `return_path` — return the result file location instead of its contents.
+  The agent sees a project-relative path where possible. A direct Ruby call
+  still returns the located Path.
+- `save_as` — retain the result at a new project-relative filename, without
+  changing the computational cache identity. For persisted jobs this exports
+  the result, `.info` and any `.files` directory. Dependencies stay at their
+  original locations. Exports are independent copies, not links. Existing
+  destinations and symlinks in the exported job tree are rejected. Live
+  results support text, TSV, chat and JSON values; a returned string is text,
+  not an implicit request to copy a file. If both options are given, the
+  tool returns the named export location. Without `return_path`, the tool
+  returns the ordinary result plus a `saved_as` receipt field. Use the
+  receipt's `result_path` to access the original persisted result.
 - `exec_type=exec` — runs the job in-process and synchronously with
   `job.exec`, without persisting a Step. Tasks exported as `exec` exports
   behave this way regardless of the parameter.
+
+For example, invoke an analysis with `save_as: "results/baseline.json"`
+(and `return_path: true` if the content is large). Its native metadata and
+auxiliary files can be inspected with `scout workflow info` and `scout
+workflow prov` at that destination. A task declaring its own `save_as`
+input retains its existing schema instead of receiving this generic option.
 
 A recursion guard backs the normal path: if the requested job is already
 running in the same process (same pid), the call raises

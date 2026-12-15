@@ -65,7 +65,8 @@ module LLM
     annotations = IndiferentHash.setup annotations if annotations
 
     start_timestamp = Chat.timestamp
-    tool_call_content = calls.collect do |tool_call|
+    workflow_results = {}
+    tool_call_content = calls.each_with_index.collect do |tool_call, call_position|
       tool_call = IndiferentHash.setup tool_call
       tool_call_id, function_name, function_arguments = call_id_name_and_arguments(tool_call)
 
@@ -108,13 +109,15 @@ module LLM
                             obj.call function_name, function_arguments
                           when String
                             if Kernel.const_defined? obj
-                              wt = Kernel.const_get obj
+                              wf = Kernel.const_get obj
                             else
                               wf = Workflow.require_workflow obj
                             end
-                            call_workflow(wf, function_name, function_arguments, request_context: request_context)
+                            call_workflow(wf, function_name, function_arguments, request_context: request_context,
+                                          result_options: (workflow_results[call_position] = {}))
                           when Workflow
-                            call_workflow(obj, function_name, function_arguments, request_context: request_context)
+                            call_workflow(obj, function_name, function_arguments, request_context: request_context,
+                                          result_options: (workflow_results[call_position] = {}))
                           when KnowledgeBase
                             call_knowledge_base(obj, function_name, function_arguments.dup)
                           else
@@ -303,10 +306,37 @@ module LLM
     tool_call_content.each_with_index.collect do |(function_name,function_arguments,tool_call_id,tool_call,content), call_position|
       error = false
       meta = []
+      step = nil
+      options = workflow_results[call_position] || {}
       if Step === content
         step = content
         Chat.allow_read_job step
-        if content.done?
+        if options[:return_path] || options[:destination]
+          begin
+            unless step.error? || step.aborted?
+              step.produce unless step.done?
+              step.join
+            end
+            if step.error? || step.aborted?
+              # The batch may already have run this job and recorded its
+              # failure. Report the native exception, not an export error.
+              error = :error
+              content = LLM.workflow_failure_content(step)
+            else
+              if options[:destination]
+                options[:saved_as] = save_workflow_step(step, options[:destination])
+              end
+              content = options[:return_path] ? present_path(options[:saved_as] || step.path) : step.load
+            end
+          rescue ScoutException, StandardError => e
+            error = :error
+            content = if step.error? || step.aborted?
+                        LLM.workflow_failure_content(step, e)
+                      else
+                        LLM.tool_exception_content(e)
+                      end
+          end
+        elsif content.done?
           content = content.load
         elsif content.error? && content.exception
           error = :error
@@ -350,6 +380,7 @@ module LLM
 
 
       begin
+        content = present_path(content) if options[:present_path] && !error
         content = case content
                   when Hash
                     # ScoutCoder: When the response of the function contains a
@@ -375,7 +406,8 @@ module LLM
 
         if (String === content) && content.length > max_content_length
           exception_msg = "Function #{function_name} #{tool_call_id} (#{Log.fingerprint function_arguments}) was executed successfully, but it returned #{content.length} characters, which is more than the maximum of #{max_content_length}. To protect the model context window this result was not returned. Here is a fingerprint of the content #{Log.fingerprint(content)}."
-          exception_msg += " The results was persisted at '#{step.path}'." if step
+          retained = options[:saved_as] || (step.path if step)
+          exception_msg += " The result was persisted at '#{present_path(retained)}'." if retained
           Log.high exception_msg
           content = {exception: exception_msg}.to_json
           error = :truncated
@@ -398,6 +430,10 @@ module LLM
       }
 
       response_message[:error] = error if error
+      response_message[:saved_as] = present_path(options[:saved_as]) if options[:saved_as]
+      if step && (!error || error == :truncated) && step.done?
+        response_message[:result_path] = present_path(step.path)
+      end
       meta = [meta] if Hash === meta
       response_message[:meta] = meta if meta && meta.any?
 

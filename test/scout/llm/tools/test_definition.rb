@@ -140,10 +140,14 @@ class TestLLMToolDefinition < Test::Unit::TestCase
       type: 'object',
       properties: {
         recipe: { type: :string, description: 'Recipe for which to extract steps' },
+        save_as: {
+          type: 'string',
+          description: 'Optional project-relative filename for retaining the result. Persisted jobs include their .info and .files; live results are serialized. The destination must not exist. The original job and cache identity are unchanged.'
+        },
         return_path: {
           default: false,
           type: 'boolean',
-          description: 'Instead of returning the result, return the path where the result is persisted. Use this when you want to pass the result to another tool or script, move it, or process it as a file without loading its contents into the conversation.'
+          description: 'Return the result file location instead of its contents. With save_as, return the named export. Files within the project are presented relative to it.'
         },
         refresh: {
           default: 'false',
@@ -174,7 +178,7 @@ class TestLLMToolDefinition < Test::Unit::TestCase
     m = setup_workflow_module
     definition = LLM.task_tool_definition(m, :step_time, ['step'])
 
-    assert_equal %i(step return_path refresh), definition[:parameters][:properties].keys
+    assert_equal %i(step save_as return_path refresh), definition[:parameters][:properties].keys
     # The empty defaults Hash recorded when inputs are given is preserved.
     assert_equal({}, definition[:parameters][:defaults])
     assert_equal false, definition[:parameters][:additionalProperties]
@@ -184,7 +188,7 @@ class TestLLMToolDefinition < Test::Unit::TestCase
     m = setup_workflow_module
     definition = LLM.task_tool_definition(m, :recipe_steps, ['recipe=lasagna'])
 
-    assert_equal %i(return_path refresh), definition[:parameters][:properties].keys
+    assert_equal %i(save_as return_path refresh), definition[:parameters][:properties].keys
     assert_equal({ 'recipe' => 'lasagna' }, definition[:parameters][:defaults])
     assert_equal false, definition[:parameters][:additionalProperties]
   end

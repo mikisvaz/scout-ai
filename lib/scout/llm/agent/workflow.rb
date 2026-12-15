@@ -99,15 +99,15 @@ module AgentWorkflow
       # after produce, or stub the helper; in-process instrumentation placed
       # around job.produce never sees these lines.
       agent.start_chat.system <<-EOF
-Your current working directory is #{Dir.pwd}.
-You are working through an workflow inference job with path #{self.path} and files_dir #{self.files_dir}.
+Your current working directory is #{Dir.pwd}. Use project-relative paths for files within it.
+You are working through a workflow inference job with path #{LLM.present_path(self.path)} and files_dir #{LLM.present_path(self.files_dir)}.
       EOF
 
       if dependencies.any?
         agent.start_chat.system <<-EOF
-This workflow job has the following depencencies:
+This workflow job has the following dependencies:
 
-#{rec_dependencies.collect(&:path) * "\n"}
+#{rec_dependencies.collect { |dependency| LLM.present_path(dependency.path) } * "\n"}
 
 Their input should already be incorporated, but they might have artifacts
         EOF
