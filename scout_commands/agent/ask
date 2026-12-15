@@ -26,6 +26,7 @@ Use STDIN to add context to the question
 -w--workflow* Add an additional workflow as a tool
 -wt--workflow_tasks* Export these tasks to the agent
 -i--imports* Chat files to import, separated by comma
+-il--inference_limit* Maximum inference rounds in this ask
 EOF
 if options[:help]
   if defined? scout_usage
@@ -113,7 +114,7 @@ if chat
     f.puts LLM.print(new)
   end
   raise "No messages returned" if LLM.purge(new).empty?
-  puts LLM.purge(new).last[:content]
+  puts Chat.setup(new).answer
 elsif inline
 
   file = Open.read inline
@@ -153,5 +154,5 @@ else
   
   agent.current_chat.concat conversation
   imports.each{|import| agent.import import } if imports
-  puts agent.chat
+  puts agent.chat(options.include?(:inference_limit) ? {inference_limit: options[:inference_limit]} : {})
 end

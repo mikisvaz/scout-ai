@@ -183,7 +183,7 @@ module Workflow
 
         result = if LLM::Agent === response
           agent = response
-          if agent.current_chat.last[:role].to_s != 'assistant'
+          if agent.current_chat.last[:role].to_s != 'assistant' && !Chat.inference_limit_reached?(agent.current_chat)
             agent.chat(return_messages: true)
           else
             agent.current_chat - agent.start_chat

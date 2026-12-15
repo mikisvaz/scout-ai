@@ -65,6 +65,10 @@ module LLM
           model: model, client: client, request_context: request_context), &block)
       end
 
+      unless options[:inference_limit].nil?
+        raise ParameterException, 'inference_limit is not supported by the legacy Bedrock loop'
+      end
+
       previous_response_id, tools = IndiferentHash.process_options options, :previous_response_id, :tools
       messages = messages.reject { |m| m[:role].to_s == 'meta' }
 

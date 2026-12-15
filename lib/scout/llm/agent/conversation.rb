@@ -5,7 +5,7 @@ module LLM
     SOCIAL_AGENT_NAME = /\A[a-z_.-]+\z/i
     SOCIAL_CONVERSATION_NAME = /\A[a-z0-9][a-z0-9_.-]*\z/i
     SOCIAL_PRIVATE_OPTIONS = %i[
-      agent client current_meta format messages no_ask_override previous_response_id
+      agent client current_meta format inference_limit messages no_ask_override previous_response_id
       process return_messages tool_choice tools
     ].freeze
 

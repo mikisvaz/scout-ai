@@ -29,6 +29,7 @@ characters '???', if they are present.
 -e--endpoint* Endpoint to use
 -b--backend* Backend to use
 -d--dry_run Dry run, don't ask
+-il--inference_limit* Maximum inference rounds in this ask
 EOF
 if options[:help]
   if defined? scout_usage
@@ -100,7 +101,7 @@ if chat
     f.puts LLM.print([{role: :user, content: question}]) unless question.empty?
     f.puts LLM.print(new)
   end
-  puts LLM.purge(new).last[:content]
+  puts Chat.setup(new).answer
 elsif inline
 
   file = Open.read inline

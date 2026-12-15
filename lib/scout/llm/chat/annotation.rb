@@ -214,6 +214,7 @@ module Chat
   end
 
   def answer
+    return Chat::INFERENCE_LIMIT_MESSAGE if Chat.inference_limit_reached?(self)
     final[:content]
   end
 

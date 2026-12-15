@@ -145,6 +145,64 @@ flag.
 
 ---
 
+## Bounded inference and continuation
+
+Pass a positive integer `inference_limit:` to `LLM.ask` or `agent.chat`
+to execute at most that many inference rounds in the shared backend loop.
+One round is one provider query, including all tools requested by its response;
+parallel tool calls count as one round. The final tool batch is executed and
+its results retained. If the model finishes naturally within the allowance,
+the return is unchanged.
+
+```ruby
+chat = LLM.chat("experiment.chat")
+delta = LLM.ask(chat, endpoint: :my_endpoint, inference_limit: 20,
+                return_messages: true, persist: false)
+chat.concat(delta)
+chat.save("experiment.chat")
+Chat.inference_limit_reached?(delta) # true if stopped with tool results
+# Continue from the same chat with a fresh allowance, without a new user turn:
+chat.concat(LLM.ask(chat, endpoint: :my_endpoint, inference_limit: 20,
+                    return_messages: true, persist: false))
+chat.save("experiment.chat")
+```
+
+With a saved chat the equivalent CLI operation is:
+
+```sh
+scout-ai agent ask MainAgent -c main.chat -e my_endpoint --inference_limit 20
+# Same command, no new question: advance the existing transcript.
+scout-ai agent ask MainAgent -c main.chat -e my_endpoint --inference_limit 20
+```
+
+`scout-ai llm ask` also accepts the option. A chat may supply
+`option: inference_limit 20`, useful for FitAgent scenarios whose runner
+invokes the agent CLI. For a checkpoint imported into another experiment,
+remove or replace this directive if you want a different allowance.
+
+When the budget prevents the next recursive inference, the last round's
+existing `meta:` record includes `inference_limit_reached=true`. No
+synthetic assistant turn is appended. The message-return form contains all
+actual outputs (including the completed tool calls and outputs); the
+text-return form reports `Stopped by inference limit` to the caller only.
+Use the message-return form for experiments, and retain the complete
+conversation and project artifacts. An intentionally limited run is not an
+exception or evidence that the scientific assignment is finished.
+
+Use `persist: false` (or disable ask persistence in configuration) to
+measure new inference: a cached complete ask can replay earlier messages
+without making provider requests. The allowance is local to one ask, not a
+global budget for independently delegated agents or retry attempts inside
+a provider query. Raw-response and tool-only modes already bypass recursion.
+The common backend loop supports this option; the separate legacy Bedrock
+loop rejects it, and relay servers must also run the updated implementation.
+For Responses sessions using a server-managed `previous_response_id`, use
+`previous_response: false` and the complete local transcript for bounded
+runs; an active server-managed id is rejected. Custom backends and custom
+workflow ask implementations must honor the option themselves.
+
+---
+
 ## Request context for workflow tasks
 
 `LLM.ask` accepts an optional `request_context:` hash for non-provider metadata

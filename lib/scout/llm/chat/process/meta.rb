@@ -143,6 +143,18 @@ module Chat
     meta
   end
 
+  INFERENCE_LIMIT_MESSAGE = 'Stopped by inference limit'.freeze
+
+  # A checkpoint ends with completed tool results, not a fabricated answer.
+  # Only the last round's meta may mark the current tail as limited.
+  def self.inference_limit_reached?(messages)
+    tail = messages.reverse_each.find { |m| m[:role].to_s != 'previous_response_id' }
+    return false unless tail && tail[:role].to_s == 'function_call_output'
+
+    marker = messages.reverse_each.find { |m| m[:role].to_s == 'meta' }
+    !!(marker && parse_meta(marker[:content])[:inference_limit_reached].to_s == 'true')
+  end
+
   # Meta messages are local bookkeeping and are not sent to the provider.
   # The last direct inference checkpoint supplies the linear chat total for
   # the next request; job metadata deliberately contributes no token counts.

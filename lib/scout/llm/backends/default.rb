@@ -541,6 +541,25 @@ module LLM
 
         messages = self.messages question, options
 
+        # Local allowance; extract after messages() merges chat options.
+        # Never pass this harness option to the provider.
+        inference_limit = IndiferentHash.process_options options, :inference_limit
+        unless inference_limit.nil?
+          inference_limit = Integer(inference_limit.to_s, 10, exception: false)
+          raise ParameterException, 'inference_limit must be a positive integer' unless inference_limit && inference_limit > 0
+
+          # A resumable checkpoint must retain its pending tool results.
+          # Chat.clear/follow cut history at previous_response_id.
+          if String === options[:previous_response_id]
+            unless options[:previous_response].to_s == 'false'
+              raise ParameterException, 'Use previous_response: false for bounded inference with a server-managed response id'
+            end
+            options.delete(:previous_response_id)
+            original_options.delete(:previous_response_id)
+            messages = Chat.clean(messages, 'previous_response_id')
+          end
+        end
+
         # {{{ Infer role and conversation from save_file
         if String === save_file
           parts = save_file.split(/\.files\//)
@@ -698,9 +717,19 @@ module LLM
         if String === options[:previous_response_id] && options[:previous_response].to_s != 'false'
           original_options[:previous_response_id] = options[:previous_response_id] = response_options[:previous_response_id]
         end
-        output = chain_tools messages_with_meta, output, tools, original_options.merge(client: client, tools: tools, log_response: log_response, current_meta: meta, relay: relay, save_file: save_file, prompt_strategies: prompt_strategies, request_context: request_context), &block
+        # process_response has already executed the complete tool batch.
+        # Only the recursive request consumes another inference round.
+        limit_reached = inference_limit == 1 && output.last && output.last[:role].to_s == 'function_call_output'
+        if limit_reached
+          meta = round_meta
+          meta['inference_limit_reached'] = true
+          Log.medium pre_message + Chat::INFERENCE_LIMIT_MESSAGE
+        else
+          original_options[:inference_limit] = inference_limit - 1 if inference_limit
+          output = chain_tools messages_with_meta, output, tools, original_options.merge(client: client, tools: tools, log_response: log_response, current_meta: meta, relay: relay, save_file: save_file, prompt_strategies: prompt_strategies, request_context: request_context), &block
+        end
 
-        if log_response && meta && meta.any?
+        if (log_response || limit_reached) && meta && meta.any?
           # The meta is about to become the first message of a segment that
           # runs until the next meta (a chained tool-call ask, whose own meta
           # was already unshifted inside `output` by the recursive call) or
@@ -730,9 +759,14 @@ module LLM
           output << { role: :previous_response_id, content: options[:previous_response_id] }
         end
 
+        # The ensure above saved the input prefix, not this final round.
+        # Persist the assembled transcript for bounded calls before returning.
+        Open.write save_file, Chat.print(messages + output) if save_file && inference_limit
+
         if return_messages
           Chat.setup output
         else
+          return Chat::INFERENCE_LIMIT_MESSAGE if Chat.inference_limit_reached?(output)
           output = Chat.clean(output)
           return '' if output.nil? || output.empty?
           Chat.purge(output).reject { |m| m[:role].to_s == 'meta' }.last&.[]('content') || ''
