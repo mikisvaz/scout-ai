@@ -236,7 +236,10 @@ module LLM
         value = parameters[name]
         parameters[name] = JSON.generate(value) if Hash === value || Array === value
       end
-      job = workflow.job(task_name.to_sym, jobname, parameters)
+      # Live execution must bind the current arguments, not a memoized Step
+      # belonging to a content-identical file at another location.
+      job = live ? workflow.job(task_name.to_sym, jobname, parameters, false) :
+                   workflow.job(task_name.to_sym, jobname, parameters)
       if live
         if request_context
           job.extend(RequestContext::StepExtension)
@@ -285,11 +288,9 @@ module LLM
           saved = save_workflow_step(job, save_as)
           return_path ? saved : job
         elsif return_path
-          if request_context
-            job.run
-          else
-            job.run(true)
-          end
+          # A path is a materialized product, not a streaming result.
+          job.run(:no_load)
+          job.join
           Chat.allow_read_job job
           job.path
         else

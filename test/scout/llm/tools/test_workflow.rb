@@ -84,6 +84,31 @@ class TestLLMToolWorkflow < Test::Unit::TestCase
     assert_equal 4, Open.read(deeply_refreshed_path).to_i
   end
 
+  def test_live_calls_bind_distinct_content_identical_files
+    require 'tmpdir'
+    Dir.mktmpdir do |dir|
+      workflow = Module.new do
+        extend Workflow
+        self.name = 'LivePathIdentityFixture'
+        self.directory = Path.setup(File.join(dir, 'jobs'))
+        input :file, :file, 'File to mutate', nil, required: true
+        task :modify => :string do |file|
+          File.binwrite(file.to_s, 'changed')
+          file.to_s
+        end
+        export_exec :modify
+      end
+      a = File.join(dir, 'a.txt')
+      b = File.join(dir, 'b.txt')
+      [a, b].each { |path| File.binwrite(path, 'same') }
+      assert_equal a, LLM.call_workflow(workflow, :modify, file: a)
+      assert_equal 'same', File.binread(b)
+      assert_equal b, LLM.call_workflow(workflow, :modify, file: b)
+      assert_equal 'changed', File.binread(a)
+      assert_equal 'changed', File.binread(b)
+    end
+  end
+
   def test_exported_task_return_semantics
     workflow = Module.new do
       extend Workflow
