@@ -25,10 +25,32 @@ module LLM
     function_arguments = begin
                            JSON.parse(function_arguments, { symbolize_names: true })
                          rescue JSON::ParserError
-                           {error: "Error parsing function arguments - #{$!.message}"}
+                           ParameterException.new("Invalid JSON in tool arguments: #{$!.message}")
                          end if String === function_arguments
 
     [tool_call_id, function_name, function_arguments]
+  end
+
+  # Validate the effective model-facing contract, not Task#assign_inputs.
+  # A filtered tool may intentionally expose only a subset of a native task.
+  # Fixed defaults are accepted (and still override supplied values); open
+  # schemas and handlers without a schema retain their existing contract.
+  def self.tool_argument_error(name, arguments, definition)
+    return ParameterException.new("Tool #{name} arguments must be a JSON object") unless Hash === arguments
+    return unless Hash === definition
+    schema = definition[:parameters] || definition['parameters'] ||
+      (definition[:function] || definition['function'] || {})[:parameters] ||
+      (definition[:function] || definition['function'] || {})['parameters']
+    return unless Hash === schema
+    strict = schema.key?(:additionalProperties) ? schema[:additionalProperties] : schema['additionalProperties']
+    return unless strict == false
+    properties = schema[:properties] || schema['properties'] || {}
+    defaults = schema[:defaults] || schema['defaults'] || {}
+    allowed = (properties.keys + defaults.keys).map(&:to_s).uniq.sort
+    unknown = arguments.keys.map(&:to_s).uniq - allowed
+    return if unknown.empty?
+    ParameterException.new("Unexpected argument(s) for #{name}: #{unknown.sort.map(&:inspect).join(', ')}. " \
+                           "Accepted arguments: #{allowed.empty? ? '(none)' : allowed.join(', ')}.")
   end
 
   # Normalize serialized meta messages (the chat-message shape
@@ -72,7 +94,13 @@ module LLM
 
       raise "No tool_call_id in #{ tool_call}" if tool_call_id.nil?
 
-      function_arguments = IndiferentHash.setup function_arguments
+      argument_error = Exception === function_arguments ? function_arguments : nil
+      function_arguments = {} if argument_error || function_arguments.nil?
+      unless Hash === function_arguments
+        argument_error = ParameterException.new("Tool #{function_name} arguments must be a JSON object")
+        function_arguments = {}
+      end
+      function_arguments = IndiferentHash.setup(function_arguments.dup)
 
       call_annotations = {}
       if annotations
@@ -93,6 +121,7 @@ module LLM
 
       definition = obj if Hash === obj
 
+      argument_error ||= tool_argument_error(function_name, function_arguments, definition)
       defaults = definition[:parameters][:defaults] if definition && definition[:parameters]
       function_arguments = function_arguments.merge(defaults) if defaults
 
@@ -104,7 +133,7 @@ module LLM
       end
       suffix = annotation_log.empty? ? '' : "annotations: #{annotation_log.join(', ')}"
       Log.high "Calling #{function_name} (#{Log.fingerprint function_arguments}): #{suffix}"
-      function_response = case obj
+      function_response = argument_error || case obj
                           when Proc
                             obj.call function_name, function_arguments
                           when String

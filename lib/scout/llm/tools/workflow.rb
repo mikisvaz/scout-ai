@@ -120,13 +120,16 @@ module LLM
       required = options[:required]
       default = task_info[:input_defaults][input]
 
-      type = scout_to_tool_input_type(type) 
+      json_input = type.to_s == 'json'
+      type = scout_to_tool_input_type(type)
       type = :array if type.to_s.end_with?('_array')
 
-      acc[input] = {
-        type: type,
-        description: description || ''
-      }
+      acc[input] = if json_input
+                     {oneOf: [{type: :object}, {type: :array, items: {}}, {type: :string}],
+                      description: (description || '') + ' Supply a JSON object or array directly, or an encoded JSON string.'}
+                   else
+                     {type: type, description: description || ''}
+                   end
 
       acc[input][:default] = default unless default.nil?
 
@@ -141,7 +144,7 @@ module LLM
         end
       end
 
-      if options && options[:file].to_s == 'true'
+      if !json_input && options && options[:file].to_s == 'true'
         acc[input] = {
           oneOf: [
             acc[input],
@@ -225,6 +228,14 @@ module LLM
       save_as = parameters.delete(:save_as) if parameters.include?(:save_as) && workflow_save_as_option?(workflow.task_info(task_name.to_sym))
       live = workflow.exec_exports.include?(task_name.to_sym) || exec_type.to_s == 'exec'
       destination = workflow_save_destination(save_as, persisted: !live) unless save_as.nil?
+      # Native JSON inputs have historically been exposed as strings. Accept
+      # structured tool arguments without changing Task#assign_inputs, ordinary
+      # Ruby job calls, or non-JSON inputs. Do not double-encode old callers.
+      workflow.task_info(task_name.to_sym)[:input_types].each do |name, type|
+        next unless type.to_s == 'json'
+        value = parameters[name]
+        parameters[name] = JSON.generate(value) if Hash === value || Array === value
+      end
       job = workflow.job(task_name.to_sym, jobname, parameters)
       if live
         if request_context
